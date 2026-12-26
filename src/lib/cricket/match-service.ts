@@ -14,6 +14,7 @@ const BALL_INTERVAL_MS = 2500;
 export interface SimulateBallResult {
   event: BallEvent | null;
   predictionsSettled?: boolean;
+  nextBallDueAtMs?: number;
   reason?: "not_due" | "paused" | "not_found";
 }
 
@@ -202,7 +203,11 @@ export async function simulateOneBallTransaction(
 
     if (!params.force && match.next_ball_due_at.getTime() > Date.now()) {
       await client.query("ROLLBACK");
-      return { event: null, reason: "not_due" };
+      return {
+        event: null,
+        reason: "not_due",
+        nextBallDueAtMs: match.next_ball_due_at.getTime(),
+      };
     }
 
     const inningsRes = await client.query<InningsRow>(
@@ -518,7 +523,11 @@ export async function simulateOneBallTransaction(
     };
 
     await client.query("COMMIT");
-    return { event, predictionsSettled };
+    return {
+      event,
+      predictionsSettled,
+      nextBallDueAtMs: Date.now() + BALL_INTERVAL_MS,
+    };
   } catch (err) {
     await client.query("ROLLBACK");
     throw err;

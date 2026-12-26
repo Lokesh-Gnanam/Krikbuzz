@@ -181,7 +181,12 @@ async function main(): Promise<void> {
           }
         }
 
-        await interruptibleSleep(POLL_INTERVAL_MS);
+        // Sleep precisely until `nextBallDueAtMs` (eliminates blind 500ms polling overshoot).
+        const sleepMs =
+          typeof result.nextBallDueAtMs === "number"
+            ? Math.min(Math.max(50, result.nextBallDueAtMs - Date.now()), 2_500)
+            : POLL_INTERVAL_MS;
+        await interruptibleSleep(sleepMs);
       } catch (err) {
         const delayMs = computeBackoffMs(consecutiveErrors);
         consecutiveErrors += 1;

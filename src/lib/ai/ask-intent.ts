@@ -46,7 +46,7 @@ export function classifyIntentDeterministic(question: string): {
   if (/boundar|four|six|\b4s\b|\b6s\b/.test(q)) {
     return { intent: "boundaries", innings };
   }
-  if (/recent\s*over|last\s*\d*\s*over|last\s*over/.test(q)) {
+  if (/recent\s*over|previous\s*over|prev\s*over|last\s*\d*\s*over|last\s*over/.test(q)) {
     return { intent: "recent_overs", innings };
   }
   if (/target|chase|need\s+to\s+win|runs\s+needed|how\s+many\s+needed/.test(q)) {

@@ -26,6 +26,9 @@ describe("final audit regression tests", () => {
     expect(classifyIntentDeterministic("How many runs needed to chase target?").intent).toBe(
       "chase_status",
     );
+    expect(classifyIntentDeterministic("What happened in the previous over?").intent).toBe(
+      "recent_overs",
+    );
     expect(classifyIntentDeterministic("Will it rain during the match?").intent).toBe(
       "unsupported",
     );
