@@ -13,7 +13,6 @@ build/
 # Vercel
 .vercel/
 
-# Environment files & secrets — NEVER commit real credentials
 .env
 .env.*
 !.env.example
