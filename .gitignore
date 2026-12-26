@@ -1,0 +1,47 @@
+# Dependencies
+node_modules/
+.pnp/
+.pnp.js
+
+# Next.js & build outputs
+.next/
+out/
+dist/
+build/
+*.tsbuildinfo
+
+# Vercel
+.vercel/
+
+# Environment files & secrets — NEVER commit real credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Testing & coverage
+coverage/
+playwright-report/
+test-results/
+
+# Python (preserved legacy backend/ folder)
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+*.db
+*.sqlite
+*.sqlite3
+
+# Logs & OS / IDE
+*.log
+logs/
+npm-debug.log*
+yarn-debug.log*
+pnpm-debug.log*
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

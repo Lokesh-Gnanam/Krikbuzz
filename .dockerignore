@@ -1,0 +1,16 @@
+node_modules
+.next
+.git
+.gitignore
+.env
+.env.*
+!.env.example
+backend
+frontend
+loadtests
+coverage
+playwright-report
+test-results
+*.log
+*.md
+docker-compose.yml
