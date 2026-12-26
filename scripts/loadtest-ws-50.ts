@@ -189,18 +189,23 @@ async function main(): Promise<void> {
       const st = stats[i]!;
       st.expectedDisconnect = true;
       st.disconnectedOnce = true;
-      const savedCursor = st.lastSeq;
-      sockets[i]?.close(1000, "Planned reconnect test");
-      setTimeout(() => {
-        void (async () => {
-          const midSnap = await fetch(`${baseUrl}/api/matches/demo/snapshot`, { cache: "no-store" });
-          const midData = (await midSnap.json()) as { lastSeq: number };
-          st.expectedDisconnect = false;
-          await attachClient(st, savedCursor, midData.lastSeq).catch(() => {
-            st.unexplainedDisconnects += 1;
-          });
-        })();
-      }, 7_000);
+      const prevSocket = sockets[i];
+      if (!prevSocket) continue;
+      // Wait for socket close to COMPLETE before capturing `savedCursor` (avoids mid-flight ball race).
+      prevSocket.once("close", () => {
+        const savedCursor = st.lastSeq;
+        setTimeout(() => {
+          void (async () => {
+            const midSnap = await fetch(`${baseUrl}/api/matches/demo/snapshot`, { cache: "no-store" });
+            const midData = (await midSnap.json()) as { lastSeq: number };
+            st.expectedDisconnect = false;
+            await attachClient(st, savedCursor, midData.lastSeq).catch(() => {
+              st.unexplainedDisconnects += 1;
+            });
+          })();
+        }, 7_000);
+      });
+      prevSocket.close(1000, "Planned reconnect test");
     }
     console.log(`[loadtest] Planned disconnect of ${reconnectCount} clients for 7s replay check.`);
   }, Math.floor(durationMs * 0.3));

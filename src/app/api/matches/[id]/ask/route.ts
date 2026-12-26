@@ -145,10 +145,15 @@ export async function POST(
     extras: number;
     target_runs: number | null;
     status: string;
+    striker_name: string | null;
+    non_striker_name: string | null;
   }>(
-    `SELECT batting_team_code, bowling_team_code, runs, wickets, legal_balls, extras, target_runs, status
-     FROM krikbuzz.innings
-     WHERE match_id = $1 AND cycle_no = $2 AND innings_no = $3`,
+    `SELECT i.batting_team_code, i.bowling_team_code, i.runs, i.wickets, i.legal_balls,
+            i.extras, i.target_runs, i.status, s.name AS striker_name, ns.name AS non_striker_name
+     FROM krikbuzz.innings i
+     LEFT JOIN krikbuzz.players s ON s.id = i.striker_id
+     LEFT JOIN krikbuzz.players ns ON ns.id = i.non_striker_id
+     WHERE i.match_id = $1 AND i.cycle_no = $2 AND i.innings_no = $3`,
     [matchId, match.current_cycle, selectedInnings],
   );
   const inn = innRes.rows[0];
@@ -179,6 +184,97 @@ export async function POST(
     case "run_rate":
       answer = `The run rate for ${inn.batting_team_code} in innings ${selectedInnings} is ${crr} (${inn.runs} runs in ${inn.legal_balls} legal balls / ${overs} overs).`;
       break;
+    case "required_run_rate":
+      if (inn.target_runs === null) {
+        answer = `No required run rate yet because innings ${selectedInnings} is batting first (${inn.batting_team_code} ${inn.runs}/${inn.wickets} in ${overs} overs).`;
+      } else {
+        const needed = Math.max(0, inn.target_runs - inn.runs);
+        const ballsLeft = Math.max(0, 120 - inn.legal_balls);
+        if (needed === 0) {
+          answer = `Target already achieved (${inn.runs}/${inn.wickets}, target ${inn.target_runs}).`;
+        } else if (ballsLeft === 0) {
+          answer = `No legal balls remaining; ${inn.batting_team_code} finished ${needed} short of ${inn.target_runs}.`;
+        } else {
+          answer = `Required run rate for ${inn.batting_team_code} is ${calculateRunRate(needed, ballsLeft)} (${needed} needed from ${ballsLeft} legal balls, target ${inn.target_runs}).`;
+        }
+      }
+      break;
+    case "last_delivery": {
+      const lastRes = await pool.query<{
+        seq: string;
+        over_no: number;
+        ball_no: number;
+        batter_name: string;
+        bowler_name: string;
+        runs: number;
+        extras: number;
+        extra_type: string | null;
+        is_wicket: boolean;
+        wicket_type: string | null;
+      }>(
+        `SELECT seq::text, over_no, ball_no, batter_name, bowler_name, runs, extras, extra_type, is_wicket, wicket_type
+         FROM krikbuzz.balls
+         WHERE match_id = $1 AND cycle_no = $2 AND innings_no = $3
+         ORDER BY seq DESC
+         LIMIT 1`,
+        [matchId, match.current_cycle, selectedInnings],
+      );
+      const lb = lastRes.rows[0];
+      answer = lb
+        ? `Last delivery (seq #${lb.seq}, ${lb.over_no}.${lb.ball_no}): ${lb.bowler_name} to ${lb.batter_name} — ${
+            lb.is_wicket
+              ? `WICKET (${lb.wicket_type ?? "out"})`
+              : lb.extra_type
+                ? `${lb.extra_type}, ${lb.runs} total run(s)`
+                : `${lb.runs} run(s)`
+          }.`
+        : `No deliveries bowled yet in innings ${selectedInnings}.`;
+      break;
+    }
+    case "partnership": {
+      const lastWkRes = await pool.query<{ score_runs: number; score_legal_balls: number }>(
+        `SELECT score_runs, score_legal_balls
+         FROM krikbuzz.balls
+         WHERE match_id = $1 AND cycle_no = $2 AND innings_no = $3 AND is_wicket = true
+         ORDER BY seq DESC
+         LIMIT 1`,
+        [matchId, match.current_cycle, selectedInnings],
+      );
+      const baseRuns = lastWkRes.rows[0]?.score_runs ?? 0;
+      const baseBalls = lastWkRes.rows[0]?.score_legal_balls ?? 0;
+      const pRuns = Math.max(0, inn.runs - baseRuns);
+      const pBalls = Math.max(0, inn.legal_balls - baseBalls);
+      const pair = [inn.striker_name, inn.non_striker_name].filter(Boolean).join(" & ");
+      answer = `Current partnership${pair ? ` (${pair})` : ""} in innings ${selectedInnings}: ${pRuns} runs off ${pBalls} legal balls.`;
+      break;
+    }
+    case "top_bowler": {
+      const bwRes = await pool.query<{
+        name: string;
+        bowl_wickets: number;
+        bowl_runs_conceded: number;
+        bowl_legal_balls: number;
+      }>(
+        `SELECT p.name, st.bowl_wickets, st.bowl_runs_conceded, st.bowl_legal_balls
+         FROM krikbuzz.player_innings_stats st
+         JOIN krikbuzz.players p ON p.id = st.player_id
+         WHERE st.match_id = $1 AND st.cycle_no = $2 AND st.innings_no = $3
+           AND p.team_code = $4 AND st.bowl_wickets > 0
+         ORDER BY st.bowl_wickets DESC, st.bowl_runs_conceded ASC, p.name ASC`,
+        [matchId, match.current_cycle, selectedInnings, inn.bowling_team_code],
+      );
+      if (bwRes.rows.length === 0) {
+        answer = `No bowler has taken a wicket yet in innings ${selectedInnings}.`;
+      } else {
+        const maxW = bwRes.rows[0]!.bowl_wickets;
+        const leaders = bwRes.rows.filter((r) => r.bowl_wickets === maxW);
+        answer =
+          leaders.length === 1
+            ? `Most successful bowler in innings ${selectedInnings}: ${leaders[0]!.name} (${maxW}/${leaders[0]!.bowl_runs_conceded} in ${formatOvers(leaders[0]!.bowl_legal_balls)} ov).`
+            : `Tied leading wicket-takers in innings ${selectedInnings} (${maxW} each): ${leaders.map((l) => `${l.name} (${l.bowl_wickets}/${l.bowl_runs_conceded})`).join(", ")}.`;
+      }
+      break;
+    }
     case "chase_status":
       if (inn.target_runs === null) {
         answer = `Innings ${selectedInnings} is batting first (${inn.batting_team_code} ${inn.runs}/${inn.wickets} after ${overs} overs); no chase target is set yet.`;

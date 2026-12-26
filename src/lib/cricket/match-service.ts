@@ -56,20 +56,23 @@ interface PlayerRow {
 }
 
 /**
- * Ensures an active `player_innings_stats` row exists for the given player/innings.
+ * Ensures active `player_innings_stats` rows exist in a single batched round trip.
  */
-async function ensureStatsRow(
+async function ensureStatsRows(
   client: pg.PoolClient,
   matchId: string,
   cycleNo: number,
   inningsNo: 1 | 2,
-  playerId: string,
+  playerIds: string[],
 ): Promise<void> {
+  const uniqueIds = [...new Set(playerIds)];
+  if (uniqueIds.length === 0) return;
+  const placeholders = uniqueIds.map((_, idx) => `($1, $2, $3, $${idx + 4})`).join(", ");
   await client.query(
     `INSERT INTO krikbuzz.player_innings_stats (match_id, cycle_no, innings_no, player_id)
-     VALUES ($1, $2, $3, $4)
+     VALUES ${placeholders}
      ON CONFLICT (match_id, cycle_no, innings_no, player_id) DO NOTHING`,
-    [matchId, cycleNo, inningsNo, playerId],
+    [matchId, cycleNo, inningsNo, ...uniqueIds],
   );
 }
 
@@ -261,10 +264,12 @@ export async function simulateOneBallTransaction(
       delivery,
     );
 
-    // Ensure stat rows exist before updating figures.
-    await ensureStatsRow(client, match.id, activeCycle, innings.innings_no, striker.id);
-    await ensureStatsRow(client, match.id, activeCycle, innings.innings_no, nonStriker.id);
-    await ensureStatsRow(client, match.id, activeCycle, innings.innings_no, bowler.id);
+    // Batched multi-row insert cuts 3 round trips down to 1.
+    await ensureStatsRows(client, match.id, activeCycle, innings.innings_no, [
+      striker.id,
+      nonStriker.id,
+      bowler.id,
+    ]);
 
     // Update batter figures (wides do not count as balls faced).
     const batterBallInc = delivery.extraType === "wide" ? 0 : 1;
@@ -329,7 +334,7 @@ export async function simulateOneBallTransaction(
       if (nextBatterRes.rows[0]) {
         nextStrikerId = nextBatterRes.rows[0].id;
         nextBatterOrder += 1;
-        await ensureStatsRow(client, match.id, activeCycle, innings.innings_no, nextStrikerId);
+        await ensureStatsRows(client, match.id, activeCycle, innings.innings_no, [nextStrikerId]);
       }
     }
 
@@ -412,8 +417,8 @@ export async function simulateOneBallTransaction(
         match_id, seq, cycle_no, innings_no, over_no, ball_no,
         batter_name, bowler_name, runs, extras, extra_type, is_legal,
         is_wicket, wicket_type, score_runs, score_wickets, score_legal_balls,
-        score_target, commentary, commentary_status
-      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,'pending')
+        score_target, commentary, commentary_status, created_at
+      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,'pending',clock_timestamp())
       RETURNING created_at`,
       [
         match.id,

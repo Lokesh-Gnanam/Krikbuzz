@@ -1,11 +1,13 @@
 /**
- * Configurable OpenAI-compatible LLM client (Groq, Gemini compat, OpenRouter, etc.).
+ * Configurable OpenAI-compatible LLM client (Gemini OpenAI-compat, Groq, OpenRouter, etc.).
  *
- * Key hardening for reasoning models (e.g. Groq `openai/gpt-oss-20b`):
- *   - Uses generous `max_tokens` budgets so internal reasoning tokens never starve `message.content`.
- *   - Sends `reasoning_effort: "low"` for known reasoning models and retries once without it on HTTP 400.
- *   - Retries once without `response_format` if a provider rejects `json_object` mode with HTTP 400.
- *   - Logs ONLY safe metadata (model, HTTP status, finish_reason, durationMs, errorClass) — never secrets/prompts.
+ * Reliability & safety features:
+ *   - Generous token budgets so reasoning models never starve JSON `message.content`.
+ *   - `reasoning_effort: "low"` for reasoning models with HTTP 400 retry fallback.
+ *   - `response_format: { type: "json_object" }` with HTTP 400 retry fallback.
+ *   - Honors HTTP 429 `Retry-After` headers.
+ *   - Lightweight circuit breaker for permanent provider errors (401/403/404/restricted org).
+ *   - Safe structured logging ONLY (model, HTTP status, finish_reason, tokens, durationMs) — never secrets/prompts.
  */
 
 export interface LlmChatMessage {
@@ -17,6 +19,41 @@ export interface LlmConfig {
   baseUrl: string;
   apiKey: string;
   model: string;
+}
+
+interface CircuitState {
+  openUntilMs: number;
+  consecutiveFailures: number;
+  lastReason: string | null;
+}
+
+const circuit: CircuitState = {
+  openUntilMs: 0,
+  consecutiveFailures: 0,
+  lastReason: null,
+};
+
+const PERMANENT_CIRCUIT_COOLDOWN_MS = 5 * 60_000; // 5 min for 401/403/404/restricted
+const TRANSIENT_CIRCUIT_COOLDOWN_MS = 30_000; // 30s after 3 consecutive transient failures
+
+export function resetLlmCircuitForTests(): void {
+  circuit.openUntilMs = 0;
+  circuit.consecutiveFailures = 0;
+  circuit.lastReason = null;
+}
+
+export function getLlmCircuitStatus(): {
+  isOpen: boolean;
+  openUntilMs: number;
+  consecutiveFailures: number;
+  lastReason: string | null;
+} {
+  return {
+    isOpen: Date.now() < circuit.openUntilMs,
+    openUntilMs: circuit.openUntilMs,
+    consecutiveFailures: circuit.consecutiveFailures,
+    lastReason: circuit.lastReason,
+  };
 }
 
 export function getLlmConfig(): LlmConfig | null {
@@ -34,12 +71,24 @@ export function isLlmConfigured(): boolean {
 export class LlmUnavailableError extends Error {
   readonly status?: number;
   readonly finishReason?: string | null;
+  readonly retryAfterSeconds?: number;
+  readonly permanent?: boolean;
 
-  constructor(message: string, meta?: { status?: number; finishReason?: string | null }) {
+  constructor(
+    message: string,
+    meta?: {
+      status?: number;
+      finishReason?: string | null;
+      retryAfterSeconds?: number;
+      permanent?: boolean;
+    },
+  ) {
     super(message);
     this.name = "LlmUnavailableError";
     this.status = meta?.status;
     this.finishReason = meta?.finishReason;
+    this.retryAfterSeconds = meta?.retryAfterSeconds;
+    this.permanent = meta?.permanent;
   }
 }
 
@@ -80,6 +129,44 @@ export function parseJsonFromLlm(raw: string): unknown {
   return JSON.parse(extractJsonObject(raw));
 }
 
+function parseRetryAfterSeconds(header: string | null): number | undefined {
+  if (!header) return undefined;
+  const numeric = Number(header.trim());
+  if (Number.isFinite(numeric) && numeric > 0) {
+    return Math.min(300, Math.ceil(numeric));
+  }
+  return undefined;
+}
+
+function recordFailure(status: number | undefined, reason: string, retryAfterSeconds?: number): void {
+  circuit.consecutiveFailures += 1;
+  circuit.lastReason = reason;
+
+  if (status === 401 || status === 403 || status === 404) {
+    circuit.openUntilMs = Date.now() + PERMANENT_CIRCUIT_COOLDOWN_MS;
+    console.warn(`[llm] Circuit OPEN for 5m due to HTTP ${status} (${reason}).`);
+    return;
+  }
+
+  if (status === 429) {
+    const delayMs = (retryAfterSeconds ?? 15) * 1000;
+    circuit.openUntilMs = Date.now() + Math.min(delayMs, 120_000);
+    console.warn(`[llm] Circuit paused for ${Math.ceil(delayMs / 1000)}s due to HTTP 429.`);
+    return;
+  }
+
+  if (circuit.consecutiveFailures >= 3) {
+    circuit.openUntilMs = Date.now() + TRANSIENT_CIRCUIT_COOLDOWN_MS;
+    console.warn(`[llm] Circuit OPEN for 30s after ${circuit.consecutiveFailures} failures.`);
+  }
+}
+
+function recordSuccess(): void {
+  circuit.openUntilMs = 0;
+  circuit.consecutiveFailures = 0;
+  circuit.lastReason = null;
+}
+
 export async function callLlmChat(params: {
   messages: LlmChatMessage[];
   maxTokens?: number;
@@ -92,6 +179,15 @@ export async function callLlmChat(params: {
   if (!config) {
     throw new LlmUnavailableError(
       "LLM provider is not configured (set LLM_BASE_URL, LLM_API_KEY, LLM_MODEL).",
+      { permanent: true },
+    );
+  }
+
+  if (Date.now() < circuit.openUntilMs) {
+    const waitSec = Math.max(1, Math.ceil((circuit.openUntilMs - Date.now()) / 1000));
+    throw new LlmUnavailableError(
+      `LLM circuit open (${circuit.lastReason ?? "recent error"}); retry in ${waitSec}s.`,
+      { retryAfterSeconds: waitSec },
     );
   }
 
@@ -134,10 +230,11 @@ export async function callLlmChat(params: {
       const durationMs = Date.now() - startedAt;
 
       if (!res.ok) {
+        const retryAfterSeconds = parseRetryAfterSeconds(res.headers.get("retry-after"));
         console.warn(
           `[llm] purpose=${purpose} model=${config.model} status=${res.status} durationMs=${durationMs} reasoningOpt=${opts.includeReasoningEffort} jsonMode=${opts.includeJsonMode}`,
         );
-        return { ok: false as const, status: res.status };
+        return { ok: false as const, status: res.status, retryAfterSeconds };
       }
 
       const data = (await res.json()) as {
@@ -156,12 +253,14 @@ export async function callLlmChat(params: {
       );
 
       if (!content) {
+        recordFailure(res.status, `empty_content:${finishReason ?? "unknown"}`);
         throw new LlmUnavailableError(
           `LLM returned empty content (finish_reason=${finishReason ?? "unknown"}).`,
           { status: res.status, finishReason },
         );
       }
 
+      recordSuccess();
       return { ok: true as const, content };
     } catch (err) {
       if (err instanceof LlmUnavailableError) throw err;
@@ -169,6 +268,7 @@ export async function callLlmChat(params: {
       console.warn(
         `[llm] purpose=${purpose} model=${config.model} errorClass=${errorClass} durationMs=${Date.now() - startedAt}`,
       );
+      recordFailure(undefined, errorClass);
       throw new LlmUnavailableError(
         errorClass === "AbortError" ? "LLM request timed out." : "LLM provider request failed.",
       );
@@ -182,15 +282,18 @@ export async function callLlmChat(params: {
 
   let first = await attempt({ includeReasoningEffort, includeJsonMode });
   if (!first.ok && first.status === 400 && (includeReasoningEffort || includeJsonMode)) {
-    // Graceful compatibility fallback for providers rejecting `reasoning_effort` or `json_object`.
     includeReasoningEffort = false;
     includeJsonMode = false;
     first = await attempt({ includeReasoningEffort, includeJsonMode });
   }
 
   if (!first.ok) {
+    const permanent = first.status === 401 || first.status === 403 || first.status === 404;
+    recordFailure(first.status, `http_${first.status}`, first.retryAfterSeconds);
     throw new LlmUnavailableError(`LLM provider returned HTTP ${first.status}.`, {
       status: first.status,
+      retryAfterSeconds: first.retryAfterSeconds,
+      permanent,
     });
   }
 
