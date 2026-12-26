@@ -1,57 +1,75 @@
-# Krikbuzz Live — Architecture & TLS Reference
+# How Krikbuzz Live works
 
-## Active Architecture
+The score has to keep moving when nobody has the page open. That is why the simulator runs in a separate Railway process. The browser can disappear, the WebSocket can reconnect to a different instance and the AI provider can be slow. PostgreSQL still records the next ball.
 
-```text
-Browser / Mobile Client
-  │  HTTPS REST (/api/*) + Native WebSocket (/ws?matchId=demo&since=<seq>)
-  ▼
-Next.js 15 App Router (Vercel Fluid Compute — Node.js runtime)
-  ├─ Runtime PG Pool (DATABASE_URL, Supabase Transaction Pooler :6543)
-  │    └─ TLS verified via Supabase Root 2021 CA (rejectUnauthorized: true)
-  └─ Redis Subscriber Hub (REDIS_URL, Upstash rediss:// TLS :6379)
-       ▲
-       │ Pub/Sub (committed events only)
-       │
-Always-On TypeScript Worker (Railway Docker — single instance, Serverless off)
-  ├─ Session PG Pool (SESSION_DATABASE_URL, Supabase Session Pooler :5432)
-  │    └─ TLS verified via Supabase Root 2021 CA (rejectUnauthorized: true)
-  ├─ Redis Publisher (REDIS_URL, Upstash rediss:// TLS :6379)
-  └─ Exponential retry backoff (1s → 30s) + safe credential-redacted diagnostics
+```mermaid
+flowchart TD
+  F["Fan browser"] -->|"HTTP and WebSocket"| W["Next.js on Vercel"]
+  W -->|"Snapshot, replay and fan actions"| D[("PostgreSQL")]
+  S["Railway worker"] -->|"Commit delivery and queue job"| D
+  S -->|"Publish after commit"| R["Redis pub/sub"]
+  W -->|"Chat and admin events"| R
+  R -->|"One subscription per active match per instance"| W
+  W -->|"Moderation and question intent"| A["LLM provider"]
+  S -->|"Commentary batch"| A
 ```
 
----
+## Follow one delivery
 
-## SSL / TLS Verification Strategy (Supabase PostgreSQL & Upstash Redis)
+1. [The worker](src/worker/index.ts) calls [the match service](src/lib/cricket/match-service.ts). The transaction locks the match row and checks the stored due time. Two workers waking together cannot both claim the same scheduled delivery.
+2. The engine advances the innings, updates player figures and assigns a match-wide sequence number. It stores the ball, any prediction results and a commentary job in the transaction. A rollback leaves the previous score intact.
+3. After commit, the worker publishes the event to Redis and records publication. A startup or recovery scan can retry an unpublished row. A crash between publication and marking the row can produce a duplicate, so sequence checks matter.
+4. The [hub](src/lib/realtime/hub.ts) forwards the event to local sockets for that match. Each browser updates its score. The commentary worker later publishes a separate update keyed by sequence number.
 
-1. **Why `self-signed certificate in certificate chain` occurred:**
-   Supabase pooler endpoints (`*.pooler.supabase.com`) serve a certificate signed by `Supabase Root 2021 CA`, which is **not** in Node.js's default system trust store (`node:22-alpine` on Railway / Vercel). Passing `{ rejectUnauthorized: true }` without `ca` caused Node.js TLS validation to fail with `SELF_SIGNED_CERT_IN_CHAIN` during PostgreSQL startup (`getUnpublishedBalls` and `simulateOneBallTransaction`).
-2. **Never disable TLS verification:**
-   `NODE_TLS_REJECT_UNAUTHORIZED=0` and `rejectUnauthorized: false` are intentionally forbidden. Remote PostgreSQL and `rediss://` Redis connections **always** verify certificates and hostnames (`servername`).
-3. **CA resolution priority (`src/lib/db.ts`):**
-   1. `SUPABASE_CA_CERT` server-side env var (raw multiline PEM or single-line `\n`-escaped PEM, validated with `crypto.X509Certificate`).
-   2. `SUPABASE_CA_CERT_PATH` optional explicit file path.
-   3. Bundled public root cert `certs/supabase-ca.crt` (included in Docker via `COPY certs/supabase-ca.crt ./certs/supabase-ca.crt` and in Vercel via `outputFileTracingIncludes` in `next.config.ts`).
-4. **URL `sslmode` override protection:**
-   `pg-connection-string` overwrites an explicit `ssl` object when query parameters such as `?sslmode=require` exist in `connectionString`. `sanitizePostgresUrl()` strips `sslmode`, `sslrootcert`, `sslcert`, `sslkey`, `ssl`, and `uselibpqcompat` before creating `new Pool(...)`, guaranteeing our explicit `{ rejectUnauthorized: true, servername, ca }` configuration always wins.
-5. **Upstash Redis (`src/lib/redis.ts`):**
-   Uses `rediss://` with explicit `tls: { rejectUnauthorized: true, servername: parsed.hostname }`. Connection lifecycle listeners (`ready`, `error`, `reconnecting`) log only host, port, TLS state, and redacted error messages—never credentials or tokens.
-6. **Pooler separation:**
-   - **Vercel serverless APIs & `/ws` (`getRuntimePool()`):** `DATABASE_URL` → Supabase **transaction pooler (port `6543`)**, unnamed parameterized queries (prepared statements disabled).
-   - **Migrations, seeds, and Railway worker (`createSessionPool()`):** `SESSION_DATABASE_URL` → Supabase **session pooler / direct (port `5432`)**, supports DDL and row-level locking (`FOR UPDATE`).
-7. **Local Windows development:**
-   - Connecting to `localhost` / `127.0.0.1` (`docker compose up -d`) disables TLS automatically for local-only containers.
-   - Connecting from Windows to Supabase works identically via `certs/supabase-ca.crt` or `SUPABASE_CA_CERT` in `.env.local`.
+The scheduled interval is 2.2 seconds. The worker sleeps until the database deadline so query time counts toward the interval. Slow commits, Redis outages and retries can still push a gap past three seconds.
 
----
+## What happens when a train goes through a tunnel?
 
-## Database Schema (`krikbuzz` private schema)
+Suppose the last ball on a phone was 560. It reconnects to `/ws?matchId=demo&since=560`. The [socket route](src/app/ws/route.ts) subscribes first and buffers incoming events. It then reads the highest committed sequence, say 564, and pages through 561–564. If 564 and 565 both came through Redis during that query, the socket discards the second 564 and sends 565 once.
 
-Created via versioned idempotent SQL in [0001_init_krikbuzz.sql](db/migrations/0001_init_krikbuzz.sql):
-- `krikbuzz.schema_migrations` — migration ledger with SHA-256 checksums
-- `krikbuzz.users` — accounts with server-enforced roles (`fan` / `admin`)
-- `krikbuzz.matches` — match state, monotonic `current_seq`, `next_ball_due_at`
-- `krikbuzz.match_cycles`, `krikbuzz.innings`, `krikbuzz.players`, `krikbuzz.player_innings_stats`
-- `krikbuzz.balls` — compact append-only delivery log, PK `(match_id, seq)`, `runs` includes `extras`
-- `krikbuzz.predictions` & `krikbuzz.leaderboard` view — deterministic rankings from scored predictions
-- `krikbuzz.chat_messages`, `krikbuzz.ai_jobs`, `krikbuzz.match_summaries`
+The browser tracks the last contiguous sequence. A gap or a silent stream triggers a reconnect. On the server, replay pages hold up to 200 balls, the live buffer holds 256 events and a slow socket is closed when queued bytes exceed 1,000,000. A fresh visit starts with a short snapshot. A returning socket can ask for older history.
+
+## Data model
+
+| Tables | What they own |
+| --- | --- |
+| `matches`, `match_cycles`, `innings` | The stable demo ID, current cursor, repeated T20 games, score, legal deliveries and chase target |
+| `players`, `player_innings_stats` | Rosters and individual batting and bowling figures for each innings |
+| `balls` | Ordered delivery history, score after each ball, publication marker and commentary |
+| `users`, `predictions`, `chat_messages` | Accounts, scored picks and accepted messages. The leaderboard is a SQL view. |
+| `ai_jobs`, `match_summaries` | Durable commentary work and reserved summary storage |
+
+See [the migration](db/migrations/0001_init_krikbuzz.sql) for the constraints. A new game increments the cycle and keeps the sequence moving. A wide adds runs and consumes a sequence number. Six legal balls complete an over. For example, 3.2 overs means 20 legal balls, so 29 runs gives a run rate of 8.70.
+
+## Predictions, login and chat
+
+The predictions endpoint accepts one-based overs. It takes the same match lock as the simulator and checks for any delivery in that over, including an opening wide. A unique key on fan, match, cycle, innings and over stops duplicate picks. Settlement sums total runs including extras when the over or innings ends. A partial final over uses the runs actually scored.
+
+Passwords are hashed with Argon2id. The API verifies Bearer tokens and checks roles on the server. The client cannot choose admin at signup. Redis applies a rolling chat limit using a sorted set and an atomic Lua script. When Redis is unconfigured there is a database rate limiter, but cross-process live delivery requires Redis. Moderation runs before an accepted message is saved and broadcast.
+
+## Where the numbers come from
+
+[Ask](src/app/api/matches/[id]/ask/route.ts) sends a question to a classifier. Its output must fit an allowed intent and innings. The app selects a parameterized query and formats the answer from the returned rows. For example, top scorer reads batting figures and includes tied leaders. The model never supplies a run total or SQL. During an outage a short list of exact question patterns still works. Unsupported questions get a refusal.
+
+[Commentary](src/worker/ai-commentary.ts) claims up to six jobs at a time. Workers skip locked rows and can reclaim abandoned jobs after two minutes. Recent deliveries get priority. Output is checked against supplied numbers and a list of unsupported details. These checks cannot prove every sentence is accurate. Repeated failures produce a labelled factual fallback. If jobs remain pending, inspect the worker startup message and provider quotas before changing the database.
+
+## What breaks first at 100,000 fans?
+
+At a 2.2-second cadence, one match needs roughly 45,500 socket deliveries per second before chat or commentary. I would measure outbound bandwidth, per-instance memory and slow consumers first. Redis shares one event across hubs, but every hub still writes to its connected clients. A reconnect wave can also turn one database read into thousands of similar replay queries.
+
+The next steps would be to distribute connections across more hubs, share short replay windows in memory and stagger reconnects. PostgreSQL would still own recovery. The unrestricted history endpoint can grow expensive with time, so new sessions use the bounded snapshot. These figures are estimates. A full-scale test is still needed.
+
+## API map
+
+| Request | Purpose |
+| --- | --- |
+| GET /api/health | Process health |
+| POST /api/auth/signup and POST /api/auth/login | Issue token and user |
+| GET /api/matches | List matches |
+| GET /api/matches/:id/balls?since=N | Return all balls after N |
+| GET /ws?matchId=demo&since=N | Upgrade to a native WebSocket |
+| POST /api/matches/:id/predictions | Record innings, over and bucket |
+| GET /api/matches/:id/leaderboard | Ranked fan scores |
+| POST /api/matches/:id/chat | Moderate and publish text |
+| POST /api/matches/:id/ask | Answer a supported question |
+| POST /api/matches/:id/simulate | Admin-only delivery |
