@@ -11,7 +11,7 @@ import {
   type MatchSnapshot,
   type MatchSummary,
   type ScoreSnapshot,
-} from "@/lib/cricket/types";
+} from "../cricket/types.js";
 
 interface DbMatchJoinRow {
   id: string;

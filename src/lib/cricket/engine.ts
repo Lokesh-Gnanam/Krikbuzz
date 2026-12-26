@@ -3,7 +3,7 @@ import {
   MAX_LEGAL_BALLS_T20,
   MAX_WICKETS,
   type ExtraType,
-} from "./types";
+} from "./types.js";
 
 export interface GeneratedDelivery {
   batterRuns: number;

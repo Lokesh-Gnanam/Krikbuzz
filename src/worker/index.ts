@@ -1,9 +1,9 @@
 import os from "node:os";
-import { loadLocalEnv } from "../lib/env";
-import { createSessionPool } from "../lib/db";
-import { getRedisPublisher, isRedisConfigured, matchChannel } from "../lib/redis";
-import { markBallPublished, simulateOneBallTransaction } from "../lib/cricket/match-service";
-import { getUnpublishedBalls } from "../lib/queries/matches";
+import { loadLocalEnv } from "../lib/env.js";
+import { createSessionPool } from "../lib/db.js";
+import { getRedisPublisher, isRedisConfigured, matchChannel } from "../lib/redis.js";
+import { markBallPublished, simulateOneBallTransaction } from "../lib/cricket/match-service.js";
+import { getUnpublishedBalls } from "../lib/queries/matches.js";
 
 loadLocalEnv();
 

@@ -1,5 +1,5 @@
 import type pg from "pg";
-import { applyDeliveryToInnings, generateSimulatedDelivery } from "./engine";
+import { applyDeliveryToInnings, generateSimulatedDelivery } from "./engine.js";
 import {
   calculateRunRate,
   formatFactualCommentary,
@@ -7,7 +7,7 @@ import {
   scorePredictionBucket,
   type BallEvent,
   type PredictionBucket,
-} from "./types";
+} from "./types.js";
 
 const BALL_INTERVAL_MS = 2500;
 

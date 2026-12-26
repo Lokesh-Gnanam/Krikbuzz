@@ -1,4 +1,4 @@
-import Redis from "ioredis";
+import { Redis } from "ioredis";
 
 export function matchChannel(matchId: string): string {
   return `krikbuzz:match:${matchId}`;

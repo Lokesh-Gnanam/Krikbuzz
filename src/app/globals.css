@@ -1,0 +1,143 @@
+@import "tailwindcss";
+
+/* -----------------------------------------------------------------------------
+ * Krikbuzz Live — Distinctive Light Broadcast Design System
+ *
+ * Brand palette (user-specified):
+ *   #8EA8C3  Mist Steel Blue   (structure, subtle stadium arcs, dot chips)
+ *   #FFDAC6  Warm Peach        (soft warmth, extras, catching-up & draft hints)
+ *   #FA9500  Cricket Amber     (primary brand action, sixes, seam mark, focus)
+ *   #D4BEBE  Rose Quartz       (soft hairline warmth, wicket card tint)
+ *   #CDFFF9  Mint Ice          (live pulse surface, fours, crisp freshness)
+ *
+ * Light canvas base `#F3F8F9` paired with deep stadium ink `#142130` for
+ * guaranteed WCAG AA/AAA readability across sunlight & mobile viewports.
+ * -------------------------------------------------------------------------- */
+
+:root {
+  --kb-mist: #8EA8C3;
+  --kb-peach: #FFDAC6;
+  --kb-amber: #FA9500;
+  --kb-rose: #D4BEBE;
+  --kb-mint: #CDFFF9;
+
+  --kb-canvas: #F3F8F9;
+  --kb-surface: #FFFFFF;
+  --kb-surface-muted: #ECF2F6;
+  --kb-ink: #142130;
+  --kb-ink-secondary: #3D5266;
+  --kb-ink-muted: #586F85;
+
+  --kb-live-bg: #CDFFF9;
+  --kb-live-fg: #085950;
+  --kb-wicket-bg: #F6E5E5;
+  --kb-wicket-fg: #9E1F34;
+  --kb-extra-bg: #FFDAC6;
+  --kb-extra-fg: #733900;
+}
+
+@layer base {
+  html {
+    background-color: var(--kb-canvas);
+    color: var(--kb-ink);
+    font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI Variable", "Segoe UI",
+      "Inter", system-ui, sans-serif;
+    -webkit-font-smoothing: antialiased;
+    overflow-x: hidden;
+  }
+
+  body {
+    background-color: var(--kb-canvas);
+    color: var(--kb-ink);
+    min-height: 100dvh;
+    overflow-x: hidden;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums lining-nums;
+  font-feature-settings: "tnum" 1, "lnum" 1;
+}
+
+/* Smooth lightweight broadcast transitions (140–220ms translate/opacity only). */
+@keyframes kb-digit-pop {
+  0% {
+    opacity: 0.45;
+    transform: translateY(5px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes kb-chip-enter {
+  0% {
+    opacity: 0;
+    transform: translateX(8px) scale(0.94);
+  }
+  100% {
+    opacity: 1;
+    transform: translateX(0) scale(1);
+  }
+}
+
+@keyframes kb-boundary-sweep {
+  0% {
+    opacity: 0.9;
+    transform: translateX(-100%);
+  }
+  100% {
+    opacity: 0;
+    transform: translateX(100%);
+  }
+}
+
+@keyframes kb-live-pulse {
+  0%, 100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(0.86);
+  }
+}
+
+.kb-animate-digit {
+  animation: kb-digit-pop 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.kb-animate-chip {
+  animation: kb-chip-enter 190ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.kb-boundary-sweep {
+  animation: kb-boundary-sweep 650ms ease-out forwards;
+}
+
+.kb-live-dot {
+  animation: kb-live-pulse 1.8s ease-in-out infinite;
+}
+
+/* Respect reduced motion globally; zero animation on replay or reduced-motion devices. */
+@media (prefers-reduced-motion: reduce) {
+  .kb-animate-digit,
+  .kb-animate-chip,
+  .kb-boundary-sweep,
+  .kb-live-dot {
+    animation: none !important;
+    transition: none !important;
+  }
+}
+
+/* Safe-area support for mobile bottom navigation. */
+.pb-safe {
+  padding-bottom: max(0.5rem, env(safe-area-inset-bottom));
+}
+
+/* Subtle custom focus rings using deep ink & cricket amber. */
+:focus-visible {
+  outline: 2px solid var(--kb-amber);
+  outline-offset: 2px;
+}

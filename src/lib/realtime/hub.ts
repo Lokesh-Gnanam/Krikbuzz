@@ -1,7 +1,7 @@
 import { EventEmitter } from "node:events";
-import type Redis from "ioredis";
-import { createRedisSubscriber, isRedisConfigured, matchChannel } from "@/lib/redis";
-import type { BallEvent, CommentaryEvent } from "@/lib/cricket/types";
+import type { Redis } from "ioredis";
+import { createRedisSubscriber, isRedisConfigured, matchChannel } from "../redis.js";
+import type { BallEvent, CommentaryEvent } from "../cricket/types.js";
 
 export type MatchStreamEvent = BallEvent | CommentaryEvent;
 

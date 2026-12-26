@@ -1,114 +1,67 @@
 # Krikbuzz Live
 
-A production-oriented real-time cricket match centre built with **FastAPI**, **PostgreSQL (Supabase)**, **SQLAlchemy 2.0**, **Alembic**, **WebSockets**, **Redis Pub/Sub**, **React + TypeScript + Vite + Tailwind CSS + shadcn/ui**, and an asynchronous **AI commentary/Q&A worker** (Gemini or Groq).
+A real-time cricket match centre built with **Next.js 15 App Router**, **strict TypeScript**, **Tailwind CSS v4**, **native WebSockets** (`@vercel/functions@3.13.0` `upgradeWebSocket` + `ws`), **Supabase PostgreSQL** (`krikbuzz` private schema), **TLS Redis pub/sub**, and an independent always-on **TypeScript worker**.
 
-> **Build Status:** Currently at **Phase 1** (repository foundation, relational schema, Alembic migration, JWT + Argon2id authentication, server-side RBAC, and health probe). Features from Phases 2–5 are **not yet implemented** and are tracked transparently below.
+> **Status:** **Phase 1 implemented and build-verified locally.**  
+> Track live progress in [PROGRESS.md](PROGRESS.md). An earlier FastAPI draft exists in `backend/` and is preserved untouched.
 
 ---
 
-## Implementation Status
+## Verified Local Checks (Phase 1)
 
-| Phase | Scope | Status |
+| Check | Command | Result |
 | --- | --- | --- |
-| **Phase 1** | Repo setup, config, SQLAlchemy models, Alembic migration `0001_initial_schema`, Argon2id + JWT auth (`signup`, `login`, `me`), server-side RBAC (`user` / `admin`), `GET /api/health`, `GET /api/admin/diagnostics`, pytest suite | **Completed & tested (24/24 pytest; verified on SQLite, Postgres pending env)** |
-| **Phase 2** | Match/ball read APIs (`GET /api/matches`, `GET /api/matches/{id}/balls?since=seq`), predictions, leaderboard, chat REST endpoints | Planned |
-| **Phase 3** | Lease-protected ball simulator (`demo`, 2.5s cadence, monotonic sequence numbers across restarts), Redis pub/sub hub, `WebSocket /ws?matchId=id&since=seq` with ordered reconnect replay, `POST /api/matches/{id}/simulate` (admin only) | Planned |
-| **Phase 4** | Asynchronous AI worker (`POST /api/matches/{id}/ask`, Gemini/Groq switchable provider, non-blocking live score path) | Planned |
-| **Phase 5** | React + TypeScript + Tailwind + shadcn/ui mobile-first match centre UI (`#0B1120` navy theme), k6 load tests, deployment guide | Planned |
+| Worker TypeScript compile | `npm run worker:build` | **Passed** |
+| TypeScript strict check | `npm run typecheck` | **Passed** |
+| Unit & route tests | `npm test` | **Passed (15/15)** |
+| ESLint | `npm run lint` | **Passed (0 errors, 0 warnings)** |
+| Next.js production build | `npm run build` | **Passed (`/` + `/api/*` + `/ws`)** |
+| Live DB migration / seed / worker | `npm run db:migrate`, `db:seed`, `worker` | **Untested (requires `.env.local` Postgres)** |
+| Live WebSocket (`vercel dev`) | `npm run dev:ws` + `npm run test:ws` | **Untested (requires DB + Vercel CLI `>=54.14.2`)** |
 
 ---
 
-## Repository Structure
+## Environment Variables (`.env.local`)
 
-```text
-Krikbuzz-/
-├── .env.example                 # Safe environment variable template
-├── .gitignore
-├── README.md
-├── ARCHITECTURE.md              # Architecture decisions & data flow
-├── AI_USAGE.md                  # Honest record of AI-assisted engineering
-├── backend/
-│   ├── alembic.ini
-│   ├── alembic/
-│   │   ├── env.py
-│   │   └── versions/
-│   │       └── 0001_initial_schema.py
-│   ├── app/
-│   │   ├── main.py              # FastAPI app factory
-│   │   ├── core/                # Settings, Argon2/JWT security, logging, RBAC deps
-│   │   ├── db/                  # SQLAlchemy Base, engine & session management
-│   │   ├── models/              # Normalized ORM schema for all phases
-│   │   ├── schemas/             # Pydantic v2 request/response contracts
-│   │   ├── services/            # Business logic (auth_service in Phase 1)
-│   │   ├── api/                 # Versioned route modules (/api/*)
-│   │   ├── simulator/           # Phase 3: ball simulator
-│   │   ├── realtime/            # Phase 3: WebSocket hub + Redis pub/sub
-│   │   └── ai_worker/           # Phase 4: async Gemini/Groq worker
-│   ├── requirements.txt
-│   ├── requirements-dev.txt
-│   └── tests/                   # Pytest + HTTPX test suite
-├── frontend/                    # Phase 5: React + TypeScript + Vite app
-└── loadtests/                   # Phase 5: k6 scripts
-```
+Copy `.env.example` to `.env.local` and fill in your credentials (never commit `.env.local`):
+
+- `DATABASE_URL` — Supabase **transaction pooler** URL (port `6543`; prepared statements disabled automatically).
+- `SESSION_DATABASE_URL` — Supabase **session pooler / direct** URL (port `5432`; used by migrations and worker).
+- `REDIS_URL` — TLS Redis URL (`rediss://...`) for cross-instance WebSocket pub/sub.
+- `JWT_SECRET` — Random secret generated via `node -e "console.log(require('crypto').randomBytes(48).toString('base64url'))"`.
+- `LLM_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL` — OpenAI-compatible provider (used in Phase 2 for commentary, moderation, and grounded Ask).
 
 ---
 
-## Local Setup (Phase 1 — Backend)
+## Windows PowerShell Quick Start
 
-### 1. Create virtual environment & install dependencies
+```powershell
+# 1. Start local Postgres + Redis (optional, separate from Supabase)
+docker compose up -d
 
-```bash
-cd backend
-python -m venv .venv
+# 2. Configure .env.local from template
+Copy-Item .env.example .env.local
 
-# Windows PowerShell
-.venv\Scripts\Activate.ps1
+# 3. Apply idempotent krikbuzz schema migrations & seed 'demo' (never resets seq)
+npm run db:migrate
+npm run db:seed
+npm run db:check
 
-# macOS / Linux
-source .venv/bin/activate
+# 4. Run the always-on ball simulator worker (separate terminal)
+npm run worker
 
-pip install -r requirements-dev.txt
-```
+# 5. Run Next.js + native WebSocket locally (requires Vercel CLI >= 54.14.2)
+npm run dev:ws
 
-### 2. Configure environment variables
-
-Copy `.env.example` to `.env` at the repository root and set `DATABASE_URL` and a strong `JWT_SECRET_KEY`:
-
-```bash
-python -c "import secrets; print(secrets.token_urlsafe(48))"
-```
-
-### 3. Run database migrations
-
-```bash
-cd backend
-alembic upgrade head
-```
-
-### 4. Start the API server
-
-```bash
-cd backend
-uvicorn app.main:app --reload --port 8000
-```
-
-Open interactive API docs at `http://localhost:8000/docs`.
-
-### 5. Run automated tests
-
-```bash
-cd backend
-pytest -v
+# 6. Verify live HTTP & WebSocket contracts
+$env:BASE_URL = "http://localhost:3000"
+npm run test:contract
+npm run test:ws
 ```
 
 ---
 
-## Implemented Phase 1 Endpoints
+## Worker Deployment (Single Always-On Instance)
 
-| Method | Path | Auth | Purpose |
-| --- | --- | --- | --- |
-| `GET` | `/api/health` | Public | Real DB connectivity check (+ Redis check when `REDIS_ENABLED=true`) |
-| `POST` | `/api/auth/signup` | Public | Register a new `user` (ignores any client-supplied role) |
-| `POST` | `/api/auth/login` | Public | Verify Argon2id password hash and issue signed JWT |
-| `GET` | `/api/auth/me` | Bearer JWT | Return current authenticated user profile |
-| `GET` | `/api/admin/diagnostics` | Bearer JWT (`admin`) | Admin-only live table counts & safe runtime metadata |
+- **Railway (recommended):** Deploy the root [Dockerfile](Dockerfile) as a **single** service with **Serverless disabled**, inject `SESSION_DATABASE_URL` and `REDIS_URL`, and verify zero viewers still advance `demo` every 2.5s.
+- **Vercel Daemon option:** Documented alternative for plans with continuous daemon capacity. Run **exactly one** option so workers do not overlap.
