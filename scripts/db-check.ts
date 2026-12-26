@@ -1,9 +1,14 @@
 import { loadLocalEnv } from "../src/lib/env";
-import { createSessionPool } from "../src/lib/db";
+import { createSessionPool, formatConnectionError, getPostgresDiagnostics } from "../src/lib/db";
 
 loadLocalEnv();
 
 async function main(): Promise<void> {
+  const diag = getPostgresDiagnostics("session");
+  console.log(
+    `[db:check] Target env=${diag.envVar} host=${diag.host} port=${diag.port} tls=${diag.tlsEnabled} ca=${diag.caSource ?? "system"}`,
+  );
+
   const pool = createSessionPool(1);
   const client = await pool.connect();
 
@@ -64,6 +69,6 @@ async function main(): Promise<void> {
 }
 
 main().catch((err) => {
-  console.error("db:check failed:", err instanceof Error ? err.message : err);
+  console.error("db:check failed:", formatConnectionError("postgres", err));
   process.exit(1);
 });

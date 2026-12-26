@@ -25,9 +25,10 @@ A real-time cricket match centre built with **Next.js 15 App Router**, **strict 
 
 Copy `.env.example` to `.env.local` and fill in your credentials (never commit `.env.local`):
 
-- `DATABASE_URL` — Supabase **transaction pooler** URL (port `6543`; prepared statements disabled automatically).
-- `SESSION_DATABASE_URL` — Supabase **session pooler / direct** URL (port `5432`; used by migrations and worker).
-- `REDIS_URL` — TLS Redis URL (`rediss://...`) for cross-instance WebSocket pub/sub.
+- `DATABASE_URL` — Supabase **transaction pooler** URL (port `6543`; used by Vercel serverless APIs & `/ws`; prepared statements disabled automatically).
+- `SESSION_DATABASE_URL` — Supabase **session pooler / direct** URL (port `5432`; used by migrations, seeds, and the Railway worker).
+- `SUPABASE_CA_CERT` — *(Optional)* Public Supabase Root CA PEM certificate (supports multiline or `\n`-escaped single-line PEM). When unset, the bundled `certs/supabase-ca.crt` (`Supabase Root 2021 CA`) is loaded automatically with `rejectUnauthorized: true`. Never set `NODE_TLS_REJECT_UNAUTHORIZED=0`.
+- `REDIS_URL` — Upstash TLS Redis URL (`rediss://default:<password>@<host>:<port>`) for cross-instance WebSocket pub/sub. Make sure there is no duplicate `REDIS_URL=` prefix inside the value.
 - `JWT_SECRET` — Random secret generated via `node -e "console.log(require('crypto').randomBytes(48).toString('base64url'))"`.
 - `LLM_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL` — OpenAI-compatible provider (used in Phase 2 for commentary, moderation, and grounded Ask).
 

@@ -26,8 +26,10 @@ COPY package.json package-lock.json ./
 RUN npm ci --omit=dev --no-audit --no-fund && npm cache clean --force
 
 COPY --from=builder /app/dist/worker ./dist/worker
+COPY certs/supabase-ca.crt ./certs/supabase-ca.crt
 
 USER krikbuzz
 
-# Worker needs SESSION_DATABASE_URL (and optionally REDIS_URL) injected via Railway env vars.
+# Worker needs SESSION_DATABASE_URL (port 5432) and REDIS_URL (rediss://) via Railway env vars.
+# Uses bundled certs/supabase-ca.crt by default, or SUPABASE_CA_CERT env var if provided.
 CMD ["node", "dist/worker/worker/index.js"]

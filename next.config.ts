@@ -4,6 +4,11 @@ const nextConfig: NextConfig = {
   reactStrictMode: true,
   poweredByHeader: false,
   serverExternalPackages: ["ws", "pg", "ioredis"],
+  outputFileTracingIncludes: {
+    "/": ["./certs/supabase-ca.crt"],
+    "/api/**/*": ["./certs/supabase-ca.crt"],
+    "/ws": ["./certs/supabase-ca.crt"],
+  },
   webpack(config) {
     config.resolve.extensionAlias = {
       ...(config.resolve.extensionAlias ?? {}),

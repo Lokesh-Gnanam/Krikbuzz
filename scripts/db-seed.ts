@@ -1,5 +1,5 @@
 import { loadLocalEnv } from "../src/lib/env";
-import { createSessionPool } from "../src/lib/db";
+import { createSessionPool, formatConnectionError, getPostgresDiagnostics } from "../src/lib/db";
 import { DEMO_MATCH, TEAM_A_ROSTER, TEAM_B_ROSTER } from "../src/lib/cricket/demo-rosters";
 
 loadLocalEnv();
@@ -9,6 +9,11 @@ loadLocalEnv();
  * Never resets `current_seq`, never deletes existing balls or replay history.
  */
 async function main(): Promise<void> {
+  const diag = getPostgresDiagnostics("session");
+  console.log(
+    `[db:seed] Target env=${diag.envVar} host=${diag.host} port=${diag.port} tls=${diag.tlsEnabled} ca=${diag.caSource ?? "system"}`,
+  );
+
   const pool = createSessionPool(1);
   const client = await pool.connect();
 
@@ -105,6 +110,6 @@ async function main(): Promise<void> {
 }
 
 main().catch((err) => {
-  console.error("db:seed failed:", err instanceof Error ? err.message : err);
+  console.error("db:seed failed:", formatConnectionError("postgres", err));
   process.exit(1);
 });
