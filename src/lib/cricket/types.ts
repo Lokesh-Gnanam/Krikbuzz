@@ -63,6 +63,44 @@ export interface CommentaryEvent {
   timestamp: string;
 }
 
+export interface ChatEvent {
+  type: "chat";
+  matchId: string;
+  id: number;
+  userId: string;
+  userName: string;
+  text: string;
+  timestamp: string;
+}
+
+export interface LeaderboardEntry {
+  rank: number;
+  userId: string;
+  userName: string;
+  totalPoints: number;
+  exactHits: number;
+  settledCount: number;
+}
+
+export interface LeaderboardEvent {
+  type: "leaderboard";
+  matchId: string;
+  leaderboard: LeaderboardEntry[];
+  timestamp: string;
+}
+
+export interface PredictionRecord {
+  id: number;
+  cycle: number;
+  innings: 1 | 2;
+  over: number; // 1-based display over (over_no + 1)
+  bucket: PredictionBucket;
+  actualRuns: number | null;
+  points: 0 | 3 | 10 | null;
+  scoredAt: string | null;
+  createdAt: string;
+}
+
 export interface MatchSummary {
   id: string;
   title: string;

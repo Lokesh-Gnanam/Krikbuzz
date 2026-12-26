@@ -1,9 +1,14 @@
 import { EventEmitter } from "node:events";
 import type { Redis } from "ioredis";
 import { createRedisSubscriber, isRedisConfigured, matchChannel } from "../redis.js";
-import type { BallEvent, CommentaryEvent } from "../cricket/types.js";
+import type {
+  BallEvent,
+  ChatEvent,
+  CommentaryEvent,
+  LeaderboardEvent,
+} from "../cricket/types.js";
 
-export type MatchStreamEvent = BallEvent | CommentaryEvent;
+export type MatchStreamEvent = BallEvent | CommentaryEvent | ChatEvent | LeaderboardEvent;
 
 type Listener = (event: MatchStreamEvent) => void;
 
@@ -47,6 +52,12 @@ class MatchRealtimeHub {
             // Ignore malformed pub/sub frames safely without tearing down the hub.
           }
         });
+        sub.on("ready", () => {
+          // Re-subscribe all active match channels automatically after Redis reconnect.
+          for (const matchId of this.subscriptions.keys()) {
+            void sub.subscribe(matchChannel(matchId)).catch(() => {});
+          }
+        });
         this.subscriber = sub;
         return sub;
       })();
@@ -67,7 +78,6 @@ class MatchRealtimeHub {
           await sub.subscribe(channel);
         });
       } else {
-        // Local single-instance bus when REDIS_URL is not configured yet.
         const busHandler = (event: MatchStreamEvent) => {
           for (const cb of listeners) {
             cb(event);

@@ -137,16 +137,19 @@ export async function GET(request: Request) {
           }
         }
 
-        // Step 5: Drain buffered live events in ascending order with deduplication.
-        buffer.sort((a, b) => a.seq - b.seq);
-        for (const buffered of buffer) {
-          if (buffered.type === "ball") {
-            if (buffered.seq <= lastSentSeq) continue;
-            if (!safeSend(buffered)) return;
-            lastSentSeq = buffered.seq;
-          } else {
-            if (!safeSend(buffered)) return;
-          }
+        // Step 5: Drain buffered live events in order, deduplicating ball events by seq.
+        const bufferedBalls = buffer
+          .filter((e): e is Extract<MatchStreamEvent, { type: "ball" }> => e.type === "ball")
+          .sort((a, b) => a.seq - b.seq);
+        const bufferedOther = buffer.filter((e) => e.type !== "ball");
+
+        for (const ball of bufferedBalls) {
+          if (ball.seq <= lastSentSeq) continue;
+          if (!safeSend(ball)) return;
+          lastSentSeq = ball.seq;
+        }
+        for (const other of bufferedOther) {
+          if (!safeSend(other)) return;
         }
         buffer.length = 0;
 

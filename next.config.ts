@@ -3,7 +3,7 @@ import type { NextConfig } from "next";
 const nextConfig: NextConfig = {
   reactStrictMode: true,
   poweredByHeader: false,
-  serverExternalPackages: ["ws", "pg", "ioredis"],
+  serverExternalPackages: ["ws", "pg", "ioredis", "@node-rs/argon2"],
   outputFileTracingIncludes: {
     "/": ["./certs/supabase-ca.crt"],
     "/api/**/*": ["./certs/supabase-ca.crt"],

@@ -13,6 +13,7 @@ const BALL_INTERVAL_MS = 2500;
 
 export interface SimulateBallResult {
   event: BallEvent | null;
+  predictionsSettled?: boolean;
   reason?: "not_due" | "paused" | "not_found";
 }
 
@@ -433,6 +434,7 @@ export async function simulateOneBallTransaction(
     );
 
     // Settle predictions for this over if it just completed (including extras).
+    let predictionsSettled = false;
     if (transition.overCompleted || transition.inningsCompleted) {
       const overSumRes = await client.query<{ over_runs: string }>(
         `SELECT COALESCE(SUM(runs), 0)::text AS over_runs
@@ -456,6 +458,7 @@ export async function simulateOneBallTransaction(
            WHERE id = $1`,
           [pred.id, actualRuns, points],
         );
+        predictionsSettled = true;
       }
     }
 
@@ -515,7 +518,7 @@ export async function simulateOneBallTransaction(
     };
 
     await client.query("COMMIT");
-    return { event };
+    return { event, predictionsSettled };
   } catch (err) {
     await client.query("ROLLBACK");
     throw err;

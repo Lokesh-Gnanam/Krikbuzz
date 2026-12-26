@@ -4,17 +4,25 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowDown,
   BarChart3,
+  LogOut,
   MessageSquare,
   Radio,
   RefreshCw,
   Sparkles,
   Target,
+  User,
 } from "lucide-react";
 import type {
   BallEvent,
+  ChatEvent,
   CommentaryEvent,
+  LeaderboardEntry,
+  LeaderboardEvent,
   MatchSnapshot,
+  PredictionBucket,
+  PredictionRecord,
 } from "@/lib/cricket/types";
+import { AuthDialog, type ClientUser } from "./AuthDialog";
 import { KrikbuzzLogo, type ConnectionState } from "./KrikbuzzBrand";
 import { ScoreHeader } from "./ScoreHeader";
 import { DeliveryChip } from "./DeliveryChip";
@@ -28,6 +36,7 @@ import {
 type MobileTab = "live" | "scorecard" | "predict" | "chat" | "ask";
 
 const MAX_RENDERED_BALLS = 80;
+const AUTH_TOKEN_KEY = "krikbuzz_jwt";
 
 interface MatchCentreClientProps {
   initialSnapshot: MatchSnapshot | null;
@@ -57,18 +66,59 @@ export function MatchCentreClient({
   const [latestEventKind, setLatestEventKind] = useState<"none" | "four" | "six" | "wicket">("none");
   const [showJumpLatest, setShowJumpLatest] = useState(false);
 
-  // Refs preserve strict contiguous cursor & avoid stale closures inside WS callbacks.
+  // Auth & live social state (drafts preserved across login prompts).
+  const [token, setToken] = useState<string | null>(null);
+  const [user, setUser] = useState<ClientUser | null>(null);
+  const [authDialogOpen, setAuthDialogOpen] = useState(false);
+  const [authReason, setAuthReason] = useState<string | undefined>(undefined);
+  const [leaderboard, setLeaderboard] = useState<LeaderboardEntry[]>([]);
+  const [chatMessages, setChatMessages] = useState<ChatEvent[]>([]);
+  const [predictions, setPredictions] = useState<PredictionRecord[]>([]);
+  const [eligibleOver, setEligibleOver] = useState<{
+    cycle: number;
+    innings: 1 | 2;
+    nextOver: number | null;
+    lockedCurrentOver: number;
+  } | null>(null);
+  const [draftBucket, setDraftBucket] = useState<PredictionBucket | null>(null);
+  const [chatDraft, setChatDraft] = useState("");
+
   const cursorRef = useRef<number>(initialSnapshot?.lastSeq ?? 0);
   const seenSeqsRef = useRef<Set<number>>(
     new Set((initialSnapshot?.recentBalls ?? []).map((b) => b.seq)),
   );
+  const seenChatIdsRef = useRef<Set<number>>(new Set());
   const heroRef = useRef<HTMLDivElement | null>(null);
   const feedRef = useRef<HTMLDivElement | null>(null);
   const retryAttemptRef = useRef(0);
   const reconnectTimerRef = useRef<number | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
+  const returnFocusRef = useRef<HTMLElement | null>(null);
   const hasSnapshot = snapshot !== null;
   const matchId = snapshot?.match.id ?? "demo";
+
+  // Restore saved session if still valid server-side.
+  useEffect(() => {
+    const saved = window.localStorage.getItem(AUTH_TOKEN_KEY);
+    if (!saved) return;
+    void (async () => {
+      try {
+        const res = await fetch("/api/auth/me", {
+          headers: { Authorization: `Bearer ${saved}` },
+          cache: "no-store",
+        });
+        if (!res.ok) {
+          window.localStorage.removeItem(AUTH_TOKEN_KEY);
+          return;
+        }
+        const data = (await res.json()) as { user: ClientUser };
+        setToken(saved);
+        setUser(data.user);
+      } catch {
+        // Ignore transient offline check.
+      }
+    })();
+  }, []);
 
   const refreshSnapshot = useCallback(async (targetId: string) => {
     try {
@@ -99,57 +149,126 @@ export function MatchCentreClient({
     }
   }, []);
 
-  // Apply a single ball event with strict dedup & no gap-skipping.
-  const applyBallEvent = useCallback((ball: BallEvent, isReplayBurst: boolean) => {
-    if (seenSeqsRef.current.has(ball.seq)) return;
+  const refreshSocial = useCallback(
+    async (targetId: string, activeToken: string | null) => {
+      try {
+        const [lbRes, chatRes, predRes] = await Promise.all([
+          fetch(`/api/matches/${encodeURIComponent(targetId)}/leaderboard`, { cache: "no-store" }),
+          fetch(`/api/matches/${encodeURIComponent(targetId)}/chat`, { cache: "no-store" }),
+          fetch(`/api/matches/${encodeURIComponent(targetId)}/predictions`, {
+            cache: "no-store",
+            headers: activeToken ? { Authorization: `Bearer ${activeToken}` } : undefined,
+          }),
+        ]);
 
-    // Never skip a sequence gap by jumping the cursor ahead.
-    if (cursorRef.current > 0 && ball.seq > cursorRef.current + 1) {
-      wsRef.current?.close(1011, "Client detected gap; replaying");
-      return;
-    }
-
-    seenSeqsRef.current.add(ball.seq);
-    cursorRef.current = Math.max(cursorRef.current, ball.seq);
-    setLastSeq(cursorRef.current);
-
-    setBalls((prev) => {
-      const next = [...prev, ball];
-      return next.length > MAX_RENDERED_BALLS ? next.slice(-MAX_RENDERED_BALLS) : next;
-    });
-
-    setSnapshot((prev) =>
-      prev
-        ? {
-            ...prev,
-            lastSeq: Math.max(prev.lastSeq, ball.seq),
-            match: {
-              ...prev.match,
-              currentSeq: Math.max(prev.match.currentSeq, ball.seq),
-              currentCycle: ball.cycle,
-              currentInnings: ball.innings,
-              score: ball.score,
-              updatedAt: ball.timestamp,
-            },
-          }
-        : prev,
-    );
-
-    if (!isReplayBurst && !document.hidden) {
-      setAnimateLatest(true);
-      if (ball.isWicket) {
-        setLatestEventKind("wicket");
-      } else if (ball.runs === 6 && ball.isLegal) {
-        setLatestEventKind("six");
-      } else if (ball.runs === 4 && ball.isLegal) {
-        setLatestEventKind("four");
-      } else {
-        setLatestEventKind("none");
+        if (lbRes.ok) {
+          const data = (await lbRes.json()) as { leaderboard: LeaderboardEntry[] };
+          setLeaderboard(data.leaderboard);
+        }
+        if (chatRes.ok) {
+          const data = (await chatRes.json()) as { messages: ChatEvent[] };
+          seenChatIdsRef.current = new Set(data.messages.map((m) => m.id));
+          setChatMessages(data.messages);
+        }
+        if (predRes.ok) {
+          const data = (await predRes.json()) as {
+            eligible: typeof eligibleOver;
+            predictions: PredictionRecord[];
+          };
+          setEligibleOver(data.eligible);
+          setPredictions(data.predictions);
+        }
+      } catch {
+        // Keep existing UI state during transient errors.
       }
-    } else {
-      setAnimateLatest(false);
-    }
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (!hasSnapshot) return;
+    void refreshSocial(matchId, token);
+  }, [hasSnapshot, matchId, token, refreshSocial]);
+
+  const appendChatMessage = useCallback((msg: ChatEvent) => {
+    if (seenChatIdsRef.current.has(msg.id)) return;
+    seenChatIdsRef.current.add(msg.id);
+    setChatMessages((prev) => [...prev.slice(-60), msg]);
   }, []);
+
+  const applyBallEvent = useCallback(
+    (ball: BallEvent, isReplayBurst: boolean) => {
+      if (seenSeqsRef.current.has(ball.seq)) return;
+
+      if (cursorRef.current > 0 && ball.seq > cursorRef.current + 1) {
+        wsRef.current?.close(1011, "Client detected gap; replaying");
+        return;
+      }
+
+      seenSeqsRef.current.add(ball.seq);
+      cursorRef.current = Math.max(cursorRef.current, ball.seq);
+      setLastSeq(cursorRef.current);
+
+      setBalls((prev) => {
+        const next = [...prev, ball];
+        return next.length > MAX_RENDERED_BALLS ? next.slice(-MAX_RENDERED_BALLS) : next;
+      });
+
+      setSnapshot((prev) =>
+        prev
+          ? {
+              ...prev,
+              lastSeq: Math.max(prev.lastSeq, ball.seq),
+              match: {
+                ...prev.match,
+                currentSeq: Math.max(prev.match.currentSeq, ball.seq),
+                currentCycle: ball.cycle,
+                currentInnings: ball.innings,
+                score: ball.score,
+                updatedAt: ball.timestamp,
+              },
+            }
+          : prev,
+      );
+
+      // Keep eligible prediction over synchronized when the first ball of a new over lands.
+      setEligibleOver((prev) => {
+        const currentOver = ball.over + 1;
+        if (!prev || prev.cycle !== ball.cycle || prev.innings !== ball.innings) {
+          return {
+            cycle: ball.cycle,
+            innings: ball.innings,
+            nextOver: currentOver + 1 <= 20 ? currentOver + 1 : null,
+            lockedCurrentOver: currentOver,
+          };
+        }
+        if (currentOver >= (prev.nextOver ?? 0)) {
+          return {
+            ...prev,
+            lockedCurrentOver: currentOver,
+            nextOver: currentOver + 1 <= 20 ? currentOver + 1 : null,
+          };
+        }
+        return prev;
+      });
+
+      if (!isReplayBurst && !document.hidden) {
+        setAnimateLatest(true);
+        if (ball.isWicket) {
+          setLatestEventKind("wicket");
+        } else if (ball.runs === 6 && ball.isLegal) {
+          setLatestEventKind("six");
+        } else if (ball.runs === 4 && ball.isLegal) {
+          setLatestEventKind("four");
+        } else {
+          setLatestEventKind("none");
+        }
+      } else {
+        setAnimateLatest(false);
+      }
+    },
+    [],
+  );
 
   const applyCommentaryEvent = useCallback((event: CommentaryEvent) => {
     setBalls((prev) =>
@@ -186,13 +305,20 @@ export function MatchCentreClient({
       ws.addEventListener("message", (msgEvent) => {
         if (disposed || typeof msgEvent.data !== "string") return;
         try {
-          const parsed = JSON.parse(msgEvent.data) as BallEvent | CommentaryEvent;
+          const parsed = JSON.parse(msgEvent.data) as
+            | BallEvent
+            | CommentaryEvent
+            | ChatEvent
+            | LeaderboardEvent;
           if (parsed.type === "ball") {
-            // Suppress animations during the initial 450ms replay burst.
             const isReplayBurst = Date.now() - connectedAt < 450;
             applyBallEvent(parsed, isReplayBurst);
           } else if (parsed.type === "commentary") {
             applyCommentaryEvent(parsed);
+          } else if (parsed.type === "chat") {
+            appendChatMessage(parsed);
+          } else if (parsed.type === "leaderboard") {
+            setLeaderboard(parsed.leaderboard);
           }
         } catch {
           // Ignore malformed frames safely.
@@ -209,6 +335,7 @@ export function MatchCentreClient({
         const jitter = Math.floor(Math.random() * 400);
         reconnectTimerRef.current = window.setTimeout(() => {
           void refreshSnapshot(matchId);
+          void refreshSocial(matchId, window.localStorage.getItem(AUTH_TOKEN_KEY));
           connect();
         }, baseDelay + jitter);
       });
@@ -230,9 +357,24 @@ export function MatchCentreClient({
       wsRef.current?.close(1000, "Tab unmounted");
       wsRef.current = null;
     };
-  }, [hasSnapshot, matchId, applyBallEvent, applyCommentaryEvent, refreshSnapshot]);
+  }, [
+    hasSnapshot,
+    matchId,
+    applyBallEvent,
+    applyCommentaryEvent,
+    appendChatMessage,
+    refreshSnapshot,
+    refreshSocial,
+  ]);
 
-  // Show compact sticky score bar once hero scrolls out of view.
+  // Refresh batting/bowling tables when user opens Scorecard tab.
+  useEffect(() => {
+    if (activeTab === "scorecard" && hasSnapshot) {
+      void refreshSnapshot(matchId);
+    }
+  }, [activeTab, hasSnapshot, matchId, refreshSnapshot]);
+
+  // Compact sticky score bar when hero scrolls out of view.
   useEffect(() => {
     const el = heroRef.current;
     if (!el || typeof IntersectionObserver === "undefined") return;
@@ -248,39 +390,72 @@ export function MatchCentreClient({
   }, [snapshot]);
 
   const orderedFeed = useMemo(() => [...balls].reverse(), [balls]);
-  const nextOver = snapshot?.match.score
-    ? Math.floor(snapshot.match.score.legalBalls / 6) + 1
-    : 1;
 
-  const handleFeedScroll = () => {
-    const el = feedRef.current;
-    if (!el) return;
-    setShowJumpLatest(el.scrollTop > 220);
+  const openAuth = (reason?: string, returnEl?: HTMLElement | null) => {
+    returnFocusRef.current = returnEl ?? (document.activeElement as HTMLElement | null);
+    setAuthReason(reason);
+    setAuthDialogOpen(true);
   };
 
-  const scrollToLatest = () => {
-    feedRef.current?.scrollTo({ top: 0, behavior: "smooth" });
+  const closeAuth = () => {
+    setAuthDialogOpen(false);
+    window.setTimeout(() => returnFocusRef.current?.focus(), 40);
+  };
+
+  const handleAuthenticated = (newToken: string, newUser: ClientUser) => {
+    window.localStorage.setItem(AUTH_TOKEN_KEY, newToken);
+    setToken(newToken);
+    setUser(newUser);
+    closeAuth();
+    void refreshSocial(matchId, newToken);
+  };
+
+  const handleSignOut = () => {
+    window.localStorage.removeItem(AUTH_TOKEN_KEY);
+    setToken(null);
+    setUser(null);
+    setPredictions([]);
   };
 
   return (
     <div className="min-h-dvh bg-[#F3F8F9] pb-24 lg:pb-10">
-      {/* Top navigation bar */}
       <header className="sticky top-0 z-30 border-b border-[#8EA8C3]/30 bg-[#FFFFFF]/95 backdrop-blur-sm">
-        <div className="mx-auto flex h-14 max-w-[1240px] items-center justify-between px-4">
+        <div className="mx-auto flex h-14 max-w-[1240px] items-center justify-between gap-2 px-4">
           <KrikbuzzLogo />
           <div className="flex items-center gap-2">
+            {user ? (
+              <button
+                type="button"
+                onClick={handleSignOut}
+                className="inline-flex min-h-[38px] items-center gap-1.5 rounded-full bg-[#CDFFF9] px-3 text-xs font-bold text-[#085950] ring-1 ring-[#085950]/20 hover:bg-[#B8F5ED]"
+              >
+                <span className="max-w-[96px] truncate">{user.name}</span>
+                <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={(e) => openAuth(undefined, e.currentTarget)}
+                className="inline-flex min-h-[38px] items-center gap-1.5 rounded-full bg-[#FA9500] px-3 text-xs font-bold text-[#142130] hover:bg-[#E58800]"
+              >
+                <User className="h-3.5 w-3.5" aria-hidden="true" />
+                Sign in
+              </button>
+            )}
             <button
               type="button"
-              onClick={() => void refreshSnapshot(matchId)}
-              className="inline-flex min-h-[38px] items-center gap-1.5 rounded-full bg-[#ECF2F6] px-3 text-xs font-semibold text-[#142130] ring-1 ring-[#8EA8C3]/40 transition-colors hover:bg-[#E1EBF2]"
+              onClick={() => {
+                void refreshSnapshot(matchId);
+                void refreshSocial(matchId, token);
+              }}
+              aria-label="Refresh match data"
+              className="inline-flex min-h-[38px] items-center gap-1.5 rounded-full bg-[#ECF2F6] px-2.5 text-xs font-semibold text-[#142130] ring-1 ring-[#8EA8C3]/40 transition-colors hover:bg-[#E1EBF2]"
             >
               <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-              <span className="hidden sm:inline">Refresh</span>
             </button>
           </div>
         </div>
 
-        {/* Compact sticky score bar on scroll */}
         {showSticky && snapshot && (
           <div className="border-t border-[#D4BEBE]/50 bg-[#FFFFFF]">
             <div className="mx-auto max-w-[1240px]">
@@ -300,7 +475,6 @@ export function MatchCentreClient({
 
       <main className="mx-auto max-w-[1240px] px-4 pt-4">
         {!snapshot ? (
-          /* Honest setup state when PostgreSQL is not yet configured — ZERO fake scores */
           <section className="mx-auto mt-4 max-w-2xl rounded-2xl bg-[#FFFFFF] p-6 shadow-[0_8px_28px_-14px_rgba(20,33,48,0.16)] ring-1 ring-[#8EA8C3]/40">
             <div className="inline-flex items-center gap-2 rounded-full bg-[#FFDAC6] px-3 py-1 text-xs font-bold text-[#733900]">
               <Radio className="h-3.5 w-3.5" aria-hidden="true" />
@@ -310,7 +484,7 @@ export function MatchCentreClient({
               Connect your database to start Krikbuzz Live
             </h1>
             <p className="mt-2 text-sm leading-relaxed text-[#3D5266]">
-              This app never displays fabricated scores or mock timers. Configure{" "}
+              Configure{" "}
               <code className="rounded bg-[#ECF2F6] px-1.5 py-0.5 text-xs font-semibold text-[#142130]">
                 DATABASE_URL
               </code>{" "}
@@ -318,13 +492,8 @@ export function MatchCentreClient({
               <code className="rounded bg-[#ECF2F6] px-1.5 py-0.5 text-xs font-semibold text-[#142130]">
                 SESSION_DATABASE_URL
               </code>{" "}
-              in <code className="rounded bg-[#ECF2F6] px-1.5 py-0.5 text-xs">.env.local</code>, then run:
+              in <code className="rounded bg-[#ECF2F6] px-1.5 py-0.5 text-xs">.env.local</code>.
             </p>
-            <pre className="mt-3 overflow-x-auto rounded-xl bg-[#142130] p-3 text-xs leading-relaxed text-[#CDFFF9]">
-{`npm run db:migrate
-npm run db:seed
-npm run worker`}
-            </pre>
             {errorMsg && (
               <p className="mt-3 rounded-lg bg-[#F6E5E5] px-3 py-2 text-xs font-medium text-[#9E1F34] ring-1 ring-[#D4BEBE]">
                 Status: {errorMsg}
@@ -341,7 +510,6 @@ npm run worker`}
           </section>
         ) : (
           <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
-            {/* Main column (2/3 width on desktop) */}
             <div className="space-y-4 lg:col-span-8">
               <div ref={heroRef}>
                 <ScoreHeader
@@ -354,7 +522,6 @@ npm run worker`}
                 />
               </div>
 
-              {/* Desktop inline switch between Commentary & Scorecard */}
               <div className="hidden items-center gap-2 lg:flex">
                 <button
                   type="button"
@@ -380,8 +547,7 @@ npm run worker`}
                 </button>
               </div>
 
-              {/* Live commentary feed */}
-              {(activeTab === "live" || activeTab === "predict" || activeTab === "chat" || activeTab === "ask") && (
+              {activeTab !== "scorecard" && (
                 <section
                   className={`${
                     activeTab === "live" ? "block" : "hidden lg:block"
@@ -397,7 +563,7 @@ npm run worker`}
                   {showJumpLatest && (
                     <button
                       type="button"
-                      onClick={scrollToLatest}
+                      onClick={() => feedRef.current?.scrollTo({ top: 0, behavior: "smooth" })}
                       className="absolute right-4 top-14 z-10 inline-flex items-center gap-1 rounded-full bg-[#142130] px-3 py-1.5 text-[11px] font-bold text-white shadow-md"
                     >
                       <ArrowDown className="h-3 w-3 rotate-180" aria-hidden="true" />
@@ -407,12 +573,15 @@ npm run worker`}
 
                   <div
                     ref={feedRef}
-                    onScroll={handleFeedScroll}
-                    className="max-h-[520px] divide-y divide-[#ECF2F6] overflow-y-auto"
+                    onScroll={() => {
+                      const el = feedRef.current;
+                      if (el) setShowJumpLatest(el.scrollTop > 220);
+                    }}
+                    className="max-h-[540px] divide-y divide-[#ECF2F6] overflow-y-auto"
                   >
                     {orderedFeed.length === 0 ? (
                       <p className="px-4 py-8 text-center text-xs text-[#586F85]">
-                        Start <code className="rounded bg-[#ECF2F6] px-1">npm run worker</code> to begin streaming deliveries.
+                        Waiting for the next delivery from the live worker.
                       </p>
                     ) : (
                       orderedFeed.map((ball) => (
@@ -435,9 +604,17 @@ npm run worker`}
                             <div className="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-[#586F85]">
                               <span className="tabular-nums">Seq #{ball.seq}</span>
                               <span>• {formatTime(ball.timestamp)}</span>
-                              {ball.commentaryStatus === "pending" && (
-                                <span className="rounded bg-[#ECF2F6] px-1.5 py-0.5 text-[10px] font-semibold text-[#3D5266]">
-                                  Factual feed • AI pending
+                              {ball.commentaryStatus === "ai" ? (
+                                <span className="rounded bg-[#CDFFF9] px-1.5 py-0.5 text-[10px] font-bold text-[#085950]">
+                                  AI commentary
+                                </span>
+                              ) : ball.commentaryStatus === "fallback" ? (
+                                <span className="rounded bg-[#E8EEF4] px-1.5 py-0.5 text-[10px] font-semibold text-[#3D5266]">
+                                  Factual summary
+                                </span>
+                              ) : (
+                                <span className="rounded bg-[#ECF2F6] px-1.5 py-0.5 text-[10px] font-semibold text-[#586F85]">
+                                  Factual • AI pending
                                 </span>
                               )}
                             </div>
@@ -449,7 +626,6 @@ npm run worker`}
                 </section>
               )}
 
-              {/* Scorecard view */}
               {activeTab === "scorecard" && (
                 <ScorecardView
                   battingTeam={snapshot.match.score?.battingTeam ?? snapshot.match.teamACode}
@@ -459,25 +635,66 @@ npm run worker`}
                 />
               )}
 
-              {/* Mobile-only tab panels */}
               <div className="lg:hidden">
-                {activeTab === "predict" && <PredictAndLeaderboardPanel nextOver={nextOver} />}
-                {activeTab === "chat" && <ChatPanel />}
-                {activeTab === "ask" && <AskPanel />}
+                {activeTab === "predict" && (
+                  <PredictAndLeaderboardPanel
+                    matchId={matchId}
+                    token={token}
+                    user={user}
+                    eligible={eligibleOver}
+                    predictions={predictions}
+                    leaderboard={leaderboard}
+                    draftBucket={draftBucket}
+                    onDraftBucketChange={setDraftBucket}
+                    onRequireAuth={openAuth}
+                    onPredictionCreated={() => void refreshSocial(matchId, token)}
+                  />
+                )}
+                {activeTab === "chat" && (
+                  <ChatPanel
+                    matchId={matchId}
+                    token={token}
+                    user={user}
+                    messages={chatMessages}
+                    draft={chatDraft}
+                    onDraftChange={setChatDraft}
+                    onRequireAuth={openAuth}
+                    onMessagePosted={appendChatMessage}
+                  />
+                )}
+                {activeTab === "ask" && <AskPanel matchId={matchId} />}
               </div>
             </div>
 
-            {/* Right rail (1/3 width on desktop) */}
             <aside className="hidden space-y-4 lg:col-span-4 lg:block">
-              <PredictAndLeaderboardPanel nextOver={nextOver} />
-              <AskPanel />
-              <ChatPanel />
+              <PredictAndLeaderboardPanel
+                matchId={matchId}
+                token={token}
+                user={user}
+                eligible={eligibleOver}
+                predictions={predictions}
+                leaderboard={leaderboard}
+                draftBucket={draftBucket}
+                onDraftBucketChange={setDraftBucket}
+                onRequireAuth={openAuth}
+                onPredictionCreated={() => void refreshSocial(matchId, token)}
+              />
+              <AskPanel matchId={matchId} />
+              <ChatPanel
+                matchId={matchId}
+                token={token}
+                user={user}
+                messages={chatMessages}
+                draft={chatDraft}
+                onDraftChange={setChatDraft}
+                onRequireAuth={openAuth}
+                onMessagePosted={appendChatMessage}
+              />
             </aside>
           </div>
         )}
       </main>
 
-      {/* Mobile 5-tab bottom navigation with 44px touch targets & safe-area */}
       <nav
         aria-label="Primary sections"
         className="pb-safe fixed inset-x-0 bottom-0 z-40 border-t border-[#8EA8C3]/35 bg-[#FFFFFF]/95 backdrop-blur-sm lg:hidden"
@@ -516,6 +733,13 @@ npm run worker`}
           })}
         </div>
       </nav>
+
+      <AuthDialog
+        open={authDialogOpen}
+        reason={authReason}
+        onClose={closeAuth}
+        onAuthenticated={handleAuthenticated}
+      />
     </div>
   );
 }
