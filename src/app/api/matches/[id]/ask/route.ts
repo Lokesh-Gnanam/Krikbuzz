@@ -1,8 +1,9 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
+import { ALLOWLISTED_INTENTS, classifyIntentDeterministic } from "@/lib/ai/ask-intent";
 import { calculateRunRate, formatOvers } from "@/lib/cricket/types";
 import { getRuntimePool, isDatabaseConfigured } from "@/lib/db";
-import { callLlmChat, LlmUnavailableError } from "@/lib/llm";
+import { callLlmChat, LlmUnavailableError, parseJsonFromLlm } from "@/lib/llm";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -14,24 +15,14 @@ const askSchema = z
   })
   .strict();
 
-const ALLOWLISTED_INTENTS = [
-  "score",
-  "run_rate",
-  "top_scorer",
-  "wickets",
-  "boundaries",
-  "recent_overs",
-  "chase_status",
-  "unsupported",
-] as const;
-
 const intentSchema = z.object({
   intent: z.enum(ALLOWLISTED_INTENTS),
   innings: z.union([z.literal(1), z.literal(2)]).nullable().optional(),
 });
 
-async function classifyIntent(question: string): Promise<z.infer<typeof intentSchema>> {
+async function classifyIntentWithLlm(question: string): Promise<z.infer<typeof intentSchema>> {
   const raw = await callLlmChat({
+    purpose: "ask-intent",
     messages: [
       {
         role: "system",
@@ -47,13 +38,14 @@ async function classifyIntent(question: string): Promise<z.infer<typeof intentSc
       },
       { role: "user", content: question },
     ],
-    maxTokens: 50,
+    // Generous budget so reasoning models (e.g. gpt-oss-20b) never exhaust max_tokens before emitting JSON.
+    maxTokens: 512,
     temperature: 0,
-    timeoutMs: 8_000,
+    timeoutMs: 10_000,
     jsonMode: true,
   });
 
-  const parsed = intentSchema.safeParse(JSON.parse(raw));
+  const parsed = intentSchema.safeParse(parseJsonFromLlm(raw));
   if (!parsed.success) {
     throw new LlmUnavailableError("Intent classifier returned invalid schema.");
   }
@@ -86,13 +78,27 @@ export async function POST(
   }
 
   let classified: z.infer<typeof intentSchema>;
+  let classifierMode: "llm" | "deterministic-fallback" = "llm";
+
   try {
-    classified = await classifyIntent(parsed.data.question);
-  } catch {
-    return NextResponse.json(
-      { error: "Ask Krikbuzz is temporarily unavailable (LLM classifier error)." },
-      { status: 503, headers: { "Retry-After": "3", "Cache-Control": "no-store" } },
+    classified = await classifyIntentWithLlm(parsed.data.question);
+  } catch (err) {
+    console.warn(
+      "[api/ask] LLM classifier unavailable; using disclosed deterministic fallback:",
+      err instanceof Error ? err.message : "error",
     );
+    classified = classifyIntentDeterministic(parsed.data.question);
+    classifierMode = "deterministic-fallback";
+    if (classified.intent === "unsupported") {
+      return NextResponse.json(
+        {
+          error:
+            "Ask Krikbuzz's AI classifier is temporarily unavailable, and this question needs AI classification. Try asking about score, top scorer, run rate, wickets, boundaries, recent overs, or target.",
+          meta: { intent: "unsupported", classifier: classifierMode },
+        },
+        { status: 503, headers: { "Retry-After": "3", "Cache-Control": "no-store" } },
+      );
+    }
   }
 
   const pool = getRuntimePool();
@@ -119,6 +125,7 @@ export async function POST(
           "I can only answer verified live match questions (score, run rate, top scorer, wickets, boundaries, recent overs, or chase target). I cannot speculate, execute SQL, or answer off-topic prompts.",
         meta: {
           intent: "unsupported",
+          classifier: classifierMode,
           cycle: match.current_cycle,
           innings: selectedInnings,
           coveredSeq,
@@ -149,7 +156,13 @@ export async function POST(
     return NextResponse.json(
       {
         answer: `Innings ${selectedInnings} has not started yet in cycle ${match.current_cycle}.`,
-        meta: { intent: classified.intent, cycle: match.current_cycle, innings: selectedInnings, coveredSeq },
+        meta: {
+          intent: classified.intent,
+          classifier: classifierMode,
+          cycle: match.current_cycle,
+          innings: selectedInnings,
+          coveredSeq,
+        },
       },
       { status: 200, headers: { "Cache-Control": "no-store" } },
     );
@@ -252,11 +265,17 @@ export async function POST(
     }
   }
 
+  const fallbackNote =
+    classifierMode === "deterministic-fallback"
+      ? " [Deterministic intent fallback — AI classifier unavailable]"
+      : "";
+
   return NextResponse.json(
     {
-      answer: `${answer} (Cycle ${match.current_cycle}, Innings ${selectedInnings}, seq #${coveredSeq})`,
+      answer: `${answer} (Cycle ${match.current_cycle}, Innings ${selectedInnings}, seq #${coveredSeq})${fallbackNote}`,
       meta: {
         intent: classified.intent,
+        classifier: classifierMode,
         cycle: match.current_cycle,
         innings: selectedInnings,
         coveredSeq,

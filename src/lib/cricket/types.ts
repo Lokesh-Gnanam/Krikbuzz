@@ -52,6 +52,9 @@ export interface BallEvent {
   commentary: string;
   commentaryStatus: "pending" | "ai" | "fallback";
   timestamp: string;
+  /** Optional latency instrumentation — never mutates canonical `timestamp`. */
+  publishTs?: string;
+  hubReceiptTs?: string;
 }
 
 export interface CommentaryEvent {

@@ -1,48 +1,59 @@
 /**
- * Native WebSocket replay & live delivery verification against BASE_URL.
- * Example (PowerShell):
- *   $env:BASE_URL="http://localhost:3000"; npm run test:ws
+ * Native WebSocket replay + live check against explicitly supplied BASE_URL.
  */
 import WebSocket from "ws";
 
 const baseUrl = process.env.BASE_URL?.trim().replace(/\/+$/, "");
 if (!baseUrl) {
-  console.error("Set BASE_URL (e.g. http://localhost:3000) before running test:ws.");
+  console.error("Set BASE_URL (e.g. https://krikbuzz-loki.vercel.app) before running test:ws.");
   process.exit(1);
 }
 
 const wsBase = baseUrl.replace(/^http/i, "ws");
-const url = `${wsBase}/ws?matchId=demo&since=0`;
 
-const received: number[] = [];
-const ws = new WebSocket(url);
+async function main(): Promise<void> {
+  const snapRes = await fetch(`${baseUrl}/api/matches/demo/snapshot`, { cache: "no-store" });
+  if (!snapRes.ok) throw new Error(`Snapshot failed: HTTP ${snapRes.status}`);
+  const snap = (await snapRes.json()) as { lastSeq: number };
+  const since = Math.max(0, snap.lastSeq - 3);
 
-const timeout = setTimeout(() => {
-  ws.close();
-  if (received.length === 0) {
-    console.error("No balls received within 10s. Ensure DB is seeded and worker is running.");
-    process.exit(1);
-  }
-  console.log(`[ok] Received ${received.length} ordered ball events (last seq=${received.at(-1)}).`);
-  process.exit(0);
-}, 10_000);
+  const received: number[] = [];
+  await new Promise<void>((resolve, reject) => {
+    const ws = new WebSocket(`${wsBase}/ws?matchId=demo&since=${since}`);
+    const timer = setTimeout(() => {
+      ws.close(1000, "Done");
+      if (received.length < 4) {
+        reject(new Error(`Expected replay + >=1 live ball, received only ${received.length}.`));
+        return;
+      }
+      resolve();
+    }, 12_000);
 
-ws.on("message", (raw) => {
-  const msg = JSON.parse(raw.toString()) as { type: string; seq?: number };
-  if (msg.type === "ball" && typeof msg.seq === "number") {
-    const prev = received.at(-1) ?? 0;
-    if (msg.seq <= prev) {
-      clearTimeout(timeout);
-      console.error(`Duplicate or out-of-order seq detected: got ${msg.seq} after ${prev}`);
-      process.exit(1);
-    }
-    received.push(msg.seq);
-    console.log(`[ws] ball seq=${msg.seq}`);
-  }
-});
+    ws.on("message", (raw) => {
+      const msg = JSON.parse(raw.toString()) as { type: string; seq?: number };
+      if (msg.type === "ball" && typeof msg.seq === "number") {
+        const prev = received.at(-1) ?? since;
+        if (msg.seq <= prev) {
+          clearTimeout(timer);
+          ws.close();
+          reject(new Error(`Duplicate or out-of-order seq: ${msg.seq} after ${prev}`));
+          return;
+        }
+        received.push(msg.seq);
+        console.log(`[ws] ball seq=${msg.seq}`);
+      }
+    });
 
-ws.on("error", (err) => {
-  clearTimeout(timeout);
-  console.error("WebSocket error:", err.message);
+    ws.on("error", (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+  });
+
+  console.log(`[ok] Received ${received.length} strictly increasing balls (${received[0]}..${received.at(-1)}).`);
+}
+
+main().catch((err) => {
+  console.error("WS check failed:", err instanceof Error ? err.message : err);
   process.exit(1);
 });

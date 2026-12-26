@@ -9,6 +9,7 @@ import type {
   PredictionRecord,
 } from "@/lib/cricket/types";
 import type { ClientUser } from "./AuthDialog";
+import { LocalTime } from "./LocalTime";
 
 interface PredictPanelProps {
   matchId: string;
@@ -69,6 +70,11 @@ export function PredictAndLeaderboardPanel({
       const data = (await res.json().catch(() => ({}))) as { error?: string };
       if (!res.ok) {
         setFeedback({ kind: "err", text: data.error ?? "Unable to save prediction." });
+        if (res.status === 409) {
+          // Refresh eligible over immediately when an over locks or was already submitted.
+          onDraftBucketChange(null);
+          onPredictionCreated();
+        }
         return;
       }
       onDraftBucketChange(null);
@@ -316,12 +322,10 @@ export function ChatPanel({
             <div key={m.id} className="rounded-xl bg-[#F3F8F9] px-3 py-2 text-xs">
               <div className="flex items-baseline justify-between gap-2">
                 <span className="font-bold text-[#142130]">{m.userName}</span>
-                <span className="tabular-nums text-[10px] text-[#586F85]">
-                  {new Date(m.timestamp).toLocaleTimeString([], {
-                    hour: "2-digit",
-                    minute: "2-digit",
-                  })}
-                </span>
+                <LocalTime
+                  iso={m.timestamp}
+                  className="tabular-nums text-[10px] text-[#586F85]"
+                />
               </div>
               <p className="mt-0.5 break-words text-[#3D5266]">{m.text}</p>
             </div>

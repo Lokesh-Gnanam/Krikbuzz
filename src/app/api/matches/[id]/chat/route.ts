@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import { requireAuth } from "@/lib/auth";
 import { getRuntimePool, isDatabaseConfigured } from "@/lib/db";
-import { callLlmChat, LlmUnavailableError } from "@/lib/llm";
+import { callLlmChat, LlmUnavailableError, parseJsonFromLlm } from "@/lib/llm";
 import { getRecentChatMessages } from "@/lib/queries/social";
 import { checkChatRateLimit } from "@/lib/rate-limit";
 import { publishMatchEvent } from "@/lib/realtime/publish";
@@ -23,6 +23,7 @@ const moderationResultSchema = z.object({
 
 async function moderateChatMessage(text: string): Promise<{ allow: boolean; reason?: string }> {
   const raw = await callLlmChat({
+    purpose: "chat-moderation",
     messages: [
       {
         role: "system",
@@ -31,13 +32,14 @@ async function moderateChatMessage(text: string): Promise<{ allow: boolean; reas
       },
       { role: "user", content: text },
     ],
-    maxTokens: 60,
+    // Generous budget so reasoning models (e.g. gpt-oss-20b) never starve JSON content.
+    maxTokens: 512,
     temperature: 0,
-    timeoutMs: 8_000,
+    timeoutMs: 10_000,
     jsonMode: true,
   });
 
-  const parsed = moderationResultSchema.safeParse(JSON.parse(raw));
+  const parsed = moderationResultSchema.safeParse(parseJsonFromLlm(raw));
   if (!parsed.success) {
     throw new LlmUnavailableError("Moderation response failed schema check.");
   }

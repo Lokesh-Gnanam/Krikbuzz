@@ -1,12 +1,16 @@
 /**
- * 50-client raw WebSocket load & reconnect replay harness.
- * Safety: requires explicit BASE_URL (never targets production automatically).
+ * Trustworthy 50-client raw WebSocket fan-out, latency & reconnect-replay harness.
  *
- * Usage (PowerShell):
- *   $env:BASE_URL="https://your-staging-app.vercel.app"
- *   $env:WS_CLIENTS="50"
- *   $env:DURATION_SECONDS="25"
- *   npm run loadtest:ws
+ * Rules enforced (Section 4 of Krikbuzz-Final-Audit.md):
+ *   - Explicitly requires BASE_URL (never auto-targets production).
+ *   - Warms up all sockets BEFORE starting the measurement window.
+ *   - Captures ending high-water mark from DB-backed HTTP history WHILE sockets stay open.
+ *   - Separates replay (by known seq boundary, NOT elapsed time!) from live delivery.
+ *   - Preserves negative clock readings (NEVER clamps negative latency to zero!).
+ *   - Reports raw end-to-end (commit -> client), publish -> client, hub -> client,
+ *     and per-sequence inter-client spread separately.
+ *   - Exits non-zero on ANY missing, duplicate, out-of-order, empty sample,
+ *     unexplained disconnect, OR any measured live latency >= 1000 ms.
  */
 import WebSocket from "ws";
 
@@ -17,14 +21,32 @@ if (!baseUrl) {
 }
 
 const clientCount = Math.max(1, Number(process.env.WS_CLIENTS ?? "50"));
-const durationMs = Math.max(5, Number(process.env.DURATION_SECONDS ?? "25")) * 1000;
+const durationSec = Math.max(10, Number(process.env.DURATION_SECONDS ?? "60"));
+const durationMs = durationSec * 1000;
 const wsBase = baseUrl.replace(/^http/i, "ws");
 
 function percentile(values: number[], p: number): number {
-  if (values.length === 0) return 0;
+  if (values.length === 0) return Number.NaN;
   const sorted = [...values].sort((a, b) => a - b);
   const idx = Math.min(sorted.length - 1, Math.floor((p / 100) * sorted.length));
-  return sorted[idx] ?? 0;
+  return sorted[idx]!;
+}
+
+function summarize(label: string, values: number[]): string {
+  if (values.length === 0) return `${label}: count=0`;
+  const min = Math.min(...values);
+  const max = Math.max(...values);
+  const over1s = values.filter((v) => v >= 1000).length;
+  const neg = values.filter((v) => v < 0).length;
+  return `${label}: count=${values.length} min=${min}ms p50=${percentile(values, 50)}ms p95=${percentile(values, 95)}ms p99=${percentile(values, 99)}ms max=${max}ms >=1000ms=${over1s} negative=${neg}`;
+}
+
+interface BallFrame {
+  type: "ball";
+  seq: number;
+  timestamp: string;
+  publishTs?: string;
+  hubReceiptTs?: string;
 }
 
 interface ClientStats {
@@ -33,63 +55,105 @@ interface ClientStats {
   lastSeq: number;
   duplicates: number;
   outOfOrder: number;
-  liveLatenciesMs: number[];
-  replayCount: number;
+  unexplainedDisconnects: number;
+  replaySeqs: number[];
+  replayEndBoundary: number; // Known seq boundary captured before reconnect (not elapsed time!)
+  expectedDisconnect: boolean;
   disconnectedOnce: boolean;
+  liveEndToEndMs: number[];
+  publishToClientMs: number[];
+  hubToClientMs: number[];
+  openTimeMs: number;
 }
 
 async function main(): Promise<void> {
   const snapRes = await fetch(`${baseUrl}/api/matches/demo/snapshot`, { cache: "no-store" });
-  if (!snapRes.ok) {
-    throw new Error(`Failed to fetch initial snapshot: HTTP ${snapRes.status}`);
-  }
+  if (!snapRes.ok) throw new Error(`Initial snapshot failed: HTTP ${snapRes.status}`);
   const snap = (await snapRes.json()) as { lastSeq: number };
   const startSeq = snap.lastSeq;
-  console.log(
-    `[loadtest] Starting ${clientCount} raw WS clients from snapshot lastSeq=${startSeq} for ${durationMs / 1000}s`,
-  );
 
   const stats: ClientStats[] = [];
-  const sockets: WebSocket[] = [];
-  const observedSeqs = new Set<number>();
+  const sockets: Array<WebSocket | null> = [];
+  const seqArrivals = new Map<number, number[]>();
+  const openPromises: Promise<void>[] = [];
 
-  const attachClient = (st: ClientStats, sinceSeq: number, isReconnect: boolean) => {
+  const attachClient = (st: ClientStats, sinceSeq: number, replayTargetSeq: number) => {
+    st.replayEndBoundary = replayTargetSeq;
+    const t0 = Date.now();
     const ws = new WebSocket(`${wsBase}/ws?matchId=demo&since=${sinceSeq}`);
-    sockets.push(ws);
-    const openedAt = Date.now();
+    sockets[st.id] = ws;
+
+    const opened = new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`Client ${st.id} open timeout`)), 15_000);
+      ws.once("open", () => {
+        clearTimeout(timer);
+        st.openTimeMs = Date.now() - t0;
+        resolve();
+      });
+      ws.once("error", (err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+    });
 
     ws.on("message", (raw) => {
+      const receivedAt = Date.now();
+      let msg: BallFrame | { type: string };
       try {
-        const msg = JSON.parse(raw.toString()) as { type: string; seq?: number; timestamp?: string };
-        if (msg.type !== "ball" || typeof msg.seq !== "number") return;
-
-        observedSeqs.add(msg.seq);
-        if (st.seen.has(msg.seq)) {
-          st.duplicates += 1;
-          return;
-        }
-        if (msg.seq < st.lastSeq) {
-          st.outOfOrder += 1;
-        }
-        st.seen.add(msg.seq);
-        st.lastSeq = Math.max(st.lastSeq, msg.seq);
-
-        if (isReconnect && Date.now() - openedAt < 1000) {
-          st.replayCount += 1;
-        } else if (msg.timestamp) {
-          const latency = Date.now() - new Date(msg.timestamp).getTime();
-          if (Number.isFinite(latency)) {
-            st.liveLatenciesMs.push(Math.max(0, latency));
-          }
-        }
+        msg = JSON.parse(raw.toString()) as BallFrame | { type: string };
       } catch {
-        // Ignore non-JSON frames.
+        return;
+      }
+      if (msg.type !== "ball") return;
+      const ball = msg as BallFrame;
+
+      if (st.seen.has(ball.seq)) {
+        st.duplicates += 1;
+        return;
+      }
+      if (ball.seq < st.lastSeq) {
+        st.outOfOrder += 1;
+      }
+      st.seen.add(ball.seq);
+      st.lastSeq = Math.max(st.lastSeq, ball.seq);
+
+      // Classify replay strictly by known sequence boundary — NEVER by elapsed time.
+      if (ball.seq <= st.replayEndBoundary) {
+        st.replaySeqs.push(ball.seq);
+        return;
+      }
+
+      const arr = seqArrivals.get(ball.seq) ?? [];
+      arr.push(receivedAt);
+      seqArrivals.set(ball.seq, arr);
+
+      // Preserve signed values (never clamp negative clock readings to 0).
+      const commitMs = new Date(ball.timestamp).getTime();
+      if (Number.isFinite(commitMs)) {
+        st.liveEndToEndMs.push(receivedAt - commitMs);
+      }
+      if (ball.publishTs) {
+        const pubMs = new Date(ball.publishTs).getTime();
+        if (Number.isFinite(pubMs)) st.publishToClientMs.push(receivedAt - pubMs);
+      }
+      if (ball.hubReceiptTs) {
+        const hubMs = new Date(ball.hubReceiptTs).getTime();
+        if (Number.isFinite(hubMs)) st.hubToClientMs.push(receivedAt - hubMs);
       }
     });
 
-    return ws;
+    ws.on("close", (code) => {
+      if (!st.expectedDisconnect && code !== 1000) {
+        st.unexplainedDisconnects += 1;
+      }
+    });
+
+    return opened;
   };
 
+  console.log(
+    `[loadtest] Opening & warming up ${clientCount} raw WS sockets from cursor=${startSeq}...`,
+  );
   for (let i = 0; i < clientCount; i++) {
     const st: ClientStats = {
       id: i,
@@ -97,73 +161,128 @@ async function main(): Promise<void> {
       lastSeq: startSeq,
       duplicates: 0,
       outOfOrder: 0,
-      liveLatenciesMs: [],
-      replayCount: 0,
+      unexplainedDisconnects: 0,
+      replaySeqs: [],
+      replayEndBoundary: startSeq,
+      expectedDisconnect: false,
       disconnectedOnce: false,
+      liveEndToEndMs: [],
+      publishToClientMs: [],
+      hubToClientMs: [],
+      openTimeMs: 0,
     };
     stats.push(st);
-    attachClient(st, startSeq, false);
+    sockets.push(null);
+    openPromises.push(attachClient(st, startSeq, startSeq));
   }
 
-  // Mid-run disconnect & replay check on 20% of clients.
-  setTimeout(() => {
-    const reconnectSubset = Math.max(1, Math.floor(clientCount * 0.2));
-    for (let i = 0; i < reconnectSubset; i++) {
+  await Promise.all(openPromises);
+  const openTimes = stats.map((s) => s.openTimeMs);
+  console.log(
+    `[loadtest] All ${clientCount} sockets open (connect min=${Math.min(...openTimes)}ms p95=${percentile(openTimes, 95)}ms max=${Math.max(...openTimes)}ms). Observing ${durationSec}s live...`,
+  );
+
+  // Mid-run reconnect replay test on 10 clients (or 20% for smaller runs).
+  const reconnectCount = Math.min(10, Math.max(1, Math.floor(clientCount * 0.2)));
+  const reconnectTimer = setTimeout(() => {
+    for (let i = 0; i < reconnectCount; i++) {
       const st = stats[i]!;
-      if (st.disconnectedOnce) continue;
+      st.expectedDisconnect = true;
       st.disconnectedOnce = true;
-      sockets[i]?.close(1000, "Simulated disconnect");
+      const savedCursor = st.lastSeq;
+      sockets[i]?.close(1000, "Planned reconnect test");
       setTimeout(() => {
-        attachClient(st, st.lastSeq, true);
-      }, 6_000);
+        void (async () => {
+          const midSnap = await fetch(`${baseUrl}/api/matches/demo/snapshot`, { cache: "no-store" });
+          const midData = (await midSnap.json()) as { lastSeq: number };
+          st.expectedDisconnect = false;
+          await attachClient(st, savedCursor, midData.lastSeq).catch(() => {
+            st.unexplainedDisconnects += 1;
+          });
+        })();
+      }, 7_000);
     }
-    console.log(`[loadtest] Disconnected ${reconnectSubset} clients for 6s reconnect replay test.`);
-  }, Math.floor(durationMs * 0.35));
+    console.log(`[loadtest] Planned disconnect of ${reconnectCount} clients for 7s replay check.`);
+  }, Math.floor(durationMs * 0.3));
 
   await new Promise((r) => setTimeout(r, durationMs));
+  clearTimeout(reconnectTimer);
 
-  for (const ws of sockets) {
-    try {
-      ws.close(1000, "Test complete");
-    } catch {
-      // Ignore already closed.
-    }
-  }
-
-  const endRes = await fetch(`${baseUrl}/api/matches/demo/balls?since=${startSeq}`, {
+  // Capture ending high-water mark WHILE sockets remain open, then drain 3s.
+  const endSnapRes = await fetch(`${baseUrl}/api/matches/demo/balls?since=${startSeq}`, {
     cache: "no-store",
   });
-  const endData = (await endRes.json()) as { balls: Array<{ seq: number }> };
+  if (!endSnapRes.ok) throw new Error(`Ending history query failed: HTTP ${endSnapRes.status}`);
+  const endData = (await endSnapRes.json()) as { balls: BallFrame[] };
   const expectedSeqs = endData.balls.map((b) => b.seq);
+  const endHighWater = expectedSeqs.at(-1) ?? startSeq;
 
-  let missingTotal = 0;
-  let dupTotal = 0;
-  let outOfOrderTotal = 0;
-  let totalReplayed = 0;
-  const allLiveLatencies: number[] = [];
+  await new Promise((r) => setTimeout(r, 3_000));
+
+  for (let i = 0; i < sockets.length; i++) {
+    stats[i]!.expectedDisconnect = true;
+    sockets[i]?.close(1000, "Test complete");
+  }
+
+  let missing = 0;
+  let dup = 0;
+  let outOfOrder = 0;
+  let unexplained = 0;
+  let replayedTotal = 0;
+  const allE2E: number[] = [];
+  const allPub: number[] = [];
+  const allHub: number[] = [];
 
   for (const st of stats) {
-    dupTotal += st.duplicates;
-    outOfOrderTotal += st.outOfOrder;
-    totalReplayed += st.replayCount;
-    for (const l of st.liveLatenciesMs) allLiveLatencies.push(l);
+    dup += st.duplicates;
+    outOfOrder += st.outOfOrder;
+    unexplained += st.unexplainedDisconnects;
+    replayedTotal += st.replaySeqs.length;
     for (const seq of expectedSeqs) {
-      if (!st.seen.has(seq)) missingTotal += 1;
+      if (!st.seen.has(seq)) missing += 1;
     }
+    allE2E.push(...st.liveEndToEndMs);
+    allPub.push(...st.publishToClientMs);
+    allHub.push(...st.hubToClientMs);
   }
 
-  const over1s = allLiveLatencies.filter((ms) => ms > 1000).length;
-  console.log("=== 50-Client WebSocket Report ===");
-  console.log(`Expected live seqs after ${startSeq}: ${expectedSeqs.length} (max=${expectedSeqs.at(-1) ?? startSeq})`);
-  console.log(`Clients: ${clientCount} | Observed unique seqs: ${observedSeqs.size}`);
-  console.log(`Missing: ${missingTotal} | Duplicates: ${dupTotal} | Out-of-order: ${outOfOrderTotal}`);
-  console.log(`Replayed balls on reconnect subset: ${totalReplayed}`);
-  console.log(
-    `Live latency (includes client/server clock offset uncertainty): samples=${allLiveLatencies.length} p50=${percentile(allLiveLatencies, 50)}ms p95=${percentile(allLiveLatencies, 95)}ms p99=${percentile(allLiveLatencies, 99)}ms max=${Math.max(0, ...allLiveLatencies)}ms >1000ms=${over1s}`,
-  );
-  if (missingTotal > 0 || dupTotal > 0 || outOfOrderTotal > 0) {
-    process.exitCode = 1;
+  const spreads: number[] = [];
+  for (const times of seqArrivals.values()) {
+    if (times.length > 1) spreads.push(Math.max(...times) - Math.min(...times));
   }
+
+  const e2eOver1s = allE2E.filter((v) => v >= 1000).length;
+  const hasNeg = allE2E.some((v) => v < 0) || allPub.some((v) => v < 0);
+
+  console.log("=== Trustworthy 50-Client WebSocket Report ===");
+  console.log(`Range: (${startSeq}, ${endHighWater}] | Expected balls: ${expectedSeqs.length}`);
+  console.log(
+    `Missing: ${missing} | Duplicates: ${dup} | Out-of-order: ${outOfOrder} | Unexplained disconnects: ${unexplained}`,
+  );
+  console.log(`Replayed balls (by seq boundary, NOT elapsed time): ${replayedTotal}`);
+  console.log(summarize("Raw end-to-end (db created_at -> client)", allE2E));
+  console.log(summarize("Publish -> client (worker -> client)", allPub));
+  console.log(summarize("Hub -> client (Redis sub -> client)", allHub));
+  console.log(summarize("Per-seq inter-client spread", spreads));
+  if (hasNeg) {
+    console.warn(
+      "[loadtest] WARNING: Negative clock deltas detected. Results include client/server clock offset uncertainty.",
+    );
+  }
+
+  if (
+    expectedSeqs.length === 0 ||
+    missing > 0 ||
+    dup > 0 ||
+    outOfOrder > 0 ||
+    unexplained > 0 ||
+    allE2E.length === 0 ||
+    e2eOver1s > 0
+  ) {
+    console.error("[loadtest] FAIL: One or more strict pass criteria were not met.");
+    process.exit(1);
+  }
+  console.log("[loadtest] PASS: All strict fan-out, replay, and latency criteria met.");
 }
 
 main().catch((err) => {

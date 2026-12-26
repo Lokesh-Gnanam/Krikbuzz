@@ -84,8 +84,8 @@ export async function GET(request: Request) {
       if (event.type === "ball") {
         if (event.seq <= lastSentSeq) return; // Deduplicate
         if (event.seq > lastSentSeq + 1) {
-          // Sequence gap detected (e.g., missed Redis frame): force clean DB replay from lastSentSeq.
-          ws.close(1011, "Sequence gap detected; reconnect to replay.");
+          // Sequence gap detected (e.g., missed Redis frame): close with 4001 to force DB replay.
+          ws.close(4001, "Sequence gap detected; reconnect to replay.");
           cleanup();
           return;
         }

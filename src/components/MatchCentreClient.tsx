@@ -24,6 +24,7 @@ import type {
 } from "@/lib/cricket/types";
 import { AuthDialog, type ClientUser } from "./AuthDialog";
 import { KrikbuzzLogo, type ConnectionState } from "./KrikbuzzBrand";
+import { LocalTime } from "./LocalTime";
 import { ScoreHeader } from "./ScoreHeader";
 import { DeliveryChip } from "./DeliveryChip";
 import { ScorecardView } from "./ScorecardView";
@@ -41,12 +42,6 @@ const AUTH_TOKEN_KEY = "krikbuzz_jwt";
 interface MatchCentreClientProps {
   initialSnapshot: MatchSnapshot | null;
   dbError: string | null;
-}
-
-function formatTime(iso: string): string {
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return "";
-  return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
 }
 
 export function MatchCentreClient({
@@ -132,13 +127,20 @@ export function MatchCentreClient({
         return false;
       }
       const fresh = (await res.json()) as MatchSnapshot;
+      // Reject stale snapshots so an older HTTP response never rolls live UI state backward.
+      if (fresh.lastSeq < cursorRef.current) {
+        return true;
+      }
       setSnapshot(fresh);
       setErrorMsg(null);
       if (fresh.recentBalls.length > 0 && seenSeqsRef.current.size === 0) {
-        for (const b of fresh.recentBalls) {
+        const bounded = fresh.recentBalls
+          .filter((b) => b.seq <= fresh.lastSeq)
+          .sort((a, b) => a.seq - b.seq);
+        for (const b of bounded) {
           seenSeqsRef.current.add(b.seq);
         }
-        setBalls(fresh.recentBalls);
+        setBalls(bounded);
         cursorRef.current = fresh.lastSeq;
         setLastSeq(fresh.lastSeq);
       }
@@ -201,7 +203,8 @@ export function MatchCentreClient({
       if (seenSeqsRef.current.has(ball.seq)) return;
 
       if (cursorRef.current > 0 && ball.seq > cursorRef.current + 1) {
-        wsRef.current?.close(1011, "Client detected gap; replaying");
+        // Use valid browser custom close code 4001 on detected sequence gap.
+        wsRef.current?.close(4001, "Client detected gap; replaying");
         return;
       }
 
@@ -210,7 +213,7 @@ export function MatchCentreClient({
       setLastSeq(cursorRef.current);
 
       setBalls((prev) => {
-        const next = [...prev, ball];
+        const next = [...prev, ball].sort((a, b) => a.seq - b.seq);
         return next.length > MAX_RENDERED_BALLS ? next.slice(-MAX_RENDERED_BALLS) : next;
       });
 
@@ -603,7 +606,7 @@ export function MatchCentreClient({
                             </p>
                             <div className="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-[#586F85]">
                               <span className="tabular-nums">Seq #{ball.seq}</span>
-                              <span>• {formatTime(ball.timestamp)}</span>
+                              <span>• <LocalTime iso={ball.timestamp} includeSeconds /></span>
                               {ball.commentaryStatus === "ai" ? (
                                 <span className="rounded bg-[#CDFFF9] px-1.5 py-0.5 text-[10px] font-bold text-[#085950]">
                                   AI commentary

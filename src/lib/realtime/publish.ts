@@ -10,12 +10,14 @@ import { getUnpublishedBalls } from "../queries/matches.js";
  * Never call before the PostgreSQL transaction commits.
  */
 export async function publishMatchEvent(matchId: string, event: MatchStreamEvent): Promise<void> {
+  const outbound: MatchStreamEvent =
+    event.type === "ball" ? { ...event, publishTs: new Date().toISOString() } : event;
   if (isRedisConfigured()) {
     const pub = getRedisPublisher();
-    await pub.publish(matchChannel(matchId), JSON.stringify(event));
+    await pub.publish(matchChannel(matchId), JSON.stringify(outbound));
     return;
   }
-  getRealtimeHub().emitLocal(matchId, event);
+  getRealtimeHub().emitLocal(matchId, outbound);
 }
 
 /**

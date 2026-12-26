@@ -45,8 +45,12 @@ class MatchRealtimeHub {
 
           try {
             const parsed = JSON.parse(rawMessage) as MatchStreamEvent;
+            const stamped: MatchStreamEvent =
+              parsed.type === "ball"
+                ? { ...parsed, hubReceiptTs: new Date().toISOString() }
+                : parsed;
             for (const listener of entry.listeners) {
-              listener(parsed);
+              listener(stamped);
             }
           } catch {
             // Ignore malformed pub/sub frames safely without tearing down the hub.
@@ -74,9 +78,17 @@ class MatchRealtimeHub {
 
       if (isRedisConfigured()) {
         const channel = matchChannel(matchId);
-        redisReady = this.getSubscriber().then(async (sub) => {
-          await sub.subscribe(channel);
-        });
+        redisReady = this.getSubscriber()
+          .then(async (sub) => {
+            await sub.subscribe(channel);
+          })
+          .catch((err) => {
+            // Evict failed subscription entry so subsequent connections can retry cleanly.
+            if (this.subscriptions.get(matchId)?.listeners === listeners) {
+              this.subscriptions.delete(matchId);
+            }
+            throw err;
+          });
       } else {
         const busHandler = (event: MatchStreamEvent) => {
           for (const cb of listeners) {
